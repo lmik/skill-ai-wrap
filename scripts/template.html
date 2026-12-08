@@ -236,6 +236,14 @@ function deco(kind, p) {
 
 /* ---------------------------------------------------------------- slides */
 const T = D.totals;
+/* wording adapts to the agents you actually used */
+const LU = D.lineup && D.lineup.length ? D.lineup : [{ name: "Claude Code" }];
+const SHORT = { "Claude Code": "Claude", "Codex": "Codex" };
+const SOLO = LU.length === 1;
+const AI = SOLO ? (SHORT[LU[0].name] || LU[0].name) : "your agents";
+const AI_CAP = SOLO ? AI : "Your agents";
+const AI_POSS = SOLO ? `${AI}'s` : "Your agents'";
+const AI_MANY = SOLO ? ({ Claude: "Claudes", Codex: "Codex agents" }[AI] || "agents") : "agents";
 const slides = [];
 const add = (pal, decoKind, html, opts = {}) => slides.push({ p: P[pal], decoKind, html, ...opts });
 
@@ -256,11 +264,23 @@ add("lime", "stripes", `
 // 3 — time together
 const weeks = T.focus_hours / 40;
 add("ink", "stars", `
-  <div class="kicker in">You and Claude spent</div>
+  <div class="kicker in">You and ${AI} spent</div>
   <div class="mega pop accent" style="--d:.1s">${count(T.focus_hours)}</div>
   <div class="h2 in" style="--d:.3s">hours together</div>
   <div class="body in mt2" style="--d:.55s">That's about <b>${weeks.toFixed(1)}</b> full work weeks.</div>
-  ${T.claude_hours > T.focus_hours * 1.1 ? `<div class="quote in mt2" style="--d:.8s">Running sessions in parallel, Claude put in <b class="accent">${fmt(T.claude_hours)} hours</b>. Overtime, paid in tokens.</div>` : ""}`);
+  ${T.claude_hours > T.focus_hours * 1.1 ? `<div class="quote in mt2" style="--d:.8s">Running sessions in parallel, ${AI_CAP.replace(/^your/, "Your")} put in <b class="accent">${fmt(T.claude_hours)} hours</b>. Overtime, paid in tokens.</div>` : ""}`);
+
+// 3b — lineup (only when you used more than one agent)
+if (!SOLO) {
+  const tot = LU.reduce((a, l) => a + l.prompts, 0) || 1, mx = Math.max(...LU.map(l => l.prompts)) || 1;
+  const [a1, a2] = LU;
+  add("sun", "rings", `
+    <div class="kicker in">Your AI lineup</div>
+    <div class="h1 slam" style="--d:.1s">${LU.length} agents,<br>one year.</div>
+    <div class="body in mt2" style="--d:.4s"><b>${esc(a1.name)}</b> got ${(() => { const v = 100 * a1.prompts / tot; return v > 99 || v < 1 ? v.toFixed(1) : Math.round(v); })()}% of your prompts. <b>${esc(a2.name)}</b> got ${fmt(a2.prompts)} of them${a2.prompts < a1.prompts / 20 ? ". A side quest" : ""}.</div>
+    <div class="hbars mt3">${LU.map((l, i) => `<div class="hbar in" style="--d:${.6 + i * .12}s"><span>${esc(l.name)}</span><div class="track"><div class="fill" style="--w:${Math.max(16, 100 * l.prompts / mx)}%;--d:${.7 + i * .12}s">${compact(l.prompts)}</div></div></div>`).join("")}</div>
+    <div class="tiles mt3">${LU.slice(0, 4).map((l, i) => `<div class="tile in" style="--d:${1 + i * .1}s"><b>${fmt(l.hours)}h</b><span>${esc(l.name)} · ${fmt(l.sessions)} sessions · ${compact(l.output_tokens)} tokens</span></div>`).join("")}</div>`, { cls: "light" });
+}
 
 // 4 — first prompt
 if (D.first_prompt) add("paper", "grid", `
@@ -284,7 +304,7 @@ if (D.top_projects.length) {
 if (D.tools.length) {
   const b = D.bash[0];
   add("black", "grid", `
-    <div class="kicker in">Claude's most-played tools</div>
+    <div class="kicker in">${AI_POSS} most-played tools</div>
     <ol class="rank mt1">${D.tools.slice(0, 5).map((t, i) => `<li class="in" style="--d:${.15 + i * .12}s"><span class="n">${i + 1}</span><span class="t">${esc(t.name)}</span><span class="v">${compact(t.count)}</span></li>`).join("")}</ol>
     <div class="body in mt3" style="--d:.9s">${fmt(T.tool_calls)} tool calls in total.${b ? ` Favorite shell command: <b class="accent mono">${esc(b.name)}</b>, run ${fmt(b.count)} times.` : ""}</div>`);
 }
@@ -353,7 +373,7 @@ if (D.marathon) add("sun", "sun", `
   <div class="kicker in">Your marathon session</div>
   <div class="mega pop" style="--d:.1s">${D.marathon.hours}<span style="font-size:.4em">h</span></div>
   <div class="body in" style="--d:.3s">of non-stop work on <b>${esc(D.marathon.project)}</b> (${esc(D.marathon.date)})${D.marathon.prompts <= 5 ? `, from just <b>${D.marathon.prompts}</b> prompt${D.marathon.prompts === 1 ? "" : "s"}. Talk about delegation.` : `, over ${fmt(D.marathon.prompts)} prompts.`}</div>
-  ${D.peak_parallel && D.peak_parallel.count > 1 ? `<div class="tile in mt3" style="--d:.7s"><b>${count(D.peak_parallel.count)} Claudes</b><span>running at once, your peak multitasking moment (${esc(D.peak_parallel.when)}).</span></div>` : ""}`, { cls: "light" });
+  ${D.peak_parallel && D.peak_parallel.count > 1 ? `<div class="tile in mt3" style="--d:.7s"><b>${count(D.peak_parallel.count)} ${AI_MANY}</b><span>running at once, your peak multitasking moment (${esc(D.peak_parallel.when)}).</span></div>` : ""}`, { cls: "light" });
 
 // 12 — most repeated prompt
 if (D.repeated.length) {
@@ -374,7 +394,7 @@ if (D.words.length > 5) {
   add("cyan", "grid", `
     <div class="kicker in">Your vocabulary, ranked</div>
     <div class="cloud mt1">${ws.map(w => `<span class="pop" style="--d:${.1 + w.i * .05}s;font-size:${4 + 9 * Math.sqrt((w.count - mn) / Math.max(mx - mn, 1))}cqw;color:${cols[w.i % 3 === 0 ? 1 : 0]}">${esc(w.word)}</span>`).join("")}</div>
-    <div class="body in mt3" style="--d:1.3s">You wrote <b>${fmt(T.words_typed)}</b> words to Claude${novels >= .5 ? `, roughly <b>${novels.toFixed(1)}</b> novels' worth` : ""}. Typical prompt: ${fmt(D.prompt_len.median)} characters. Biggest paste: <b>${compact(D.prompt_len.longest)}</b>.</div>`, { cls: "light" });
+    <div class="body in mt3" style="--d:1.3s">You wrote <b>${fmt(T.words_typed)}</b> words to ${AI}${novels >= .5 ? `, roughly <b>${novels.toFixed(1)}</b> novels' worth` : ""}. Typical prompt: ${fmt(D.prompt_len.median)} characters. Biggest paste: <b>${compact(D.prompt_len.longest)}</b>.</div>`, { cls: "light" });
 }
 
 // 14 — manners
@@ -398,14 +418,14 @@ if (D.words.length > 5) {
 if (T.output_tokens > 0) {
   const wp = T.output_tokens / 780000; // War and Peace ≈ 587k words ≈ 780k tokens
   add("night", "stars", `
-    <div class="kicker in">Claude wrote you</div>
+    <div class="kicker in">${AI_CAP} wrote you</div>
     <div class="mega pop accent" style="--d:.1s">${count(T.output_tokens, "compact")}</div>
     <div class="h2 in" style="--d:.3s">tokens</div>
     <div class="body in mt1" style="--d:.5s">That's about <b>${fmt(wp)}×</b> the length of <i>War and Peace</i>.</div>
     <div class="tiles mt3">
       <div class="tile in" style="--d:.7s"><b>${count(T.input_tokens, "compact")}</b><span>tokens of context read</span></div>
       <div class="tile in" style="--d:.8s"><b>${count(T.think_hours)}h</b><span>spent thinking before answering</span></div>
-      ${D.compactions ? `<div class="tile wide in" style="--d:.9s"><b>${count(D.compactions)}</b><span>times you filled the context window and Claude had to compact</span></div>` : ""}
+      ${D.compactions ? `<div class="tile wide in" style="--d:.9s"><b>${count(D.compactions)}</b><span>times a context window filled up and had to be compacted</span></div>` : ""}
     </div>`);
 }
 
@@ -417,7 +437,7 @@ if (D.code.files > 0) {
     <div class="big pop" style="--d:.1s">+${count(c.added, "compact")}</div>
     <div class="h3 in" style="--d:.25s;opacity:.7">−${compact(c.removed)} lines</div>
     <div class="body in mt1" style="--d:.4s">across <b>${fmt(c.files)}</b> files. ${c.most_edited ? `Most-edited: <b class="mono">${esc(c.most_edited.name)}</b> (${fmt(c.most_edited.count)} edits).` : ""}</div>
-    ${D.languages.length ? `<div class="hbars mt3">${D.languages.slice(0, 5).map((l, i) => `<div class="hbar in" style="--d:${.5 + i * .1}s"><span>${esc(l.name)}</span><div class="track"><div class="fill" style="--w:${Math.max(8, 100 * l.count / lmax)}%;--d:${.6 + i * .1}s">${compact(l.count)}</div></div></div>`).join("")}</div>` : ""}`, { cls: "light" });
+    ${D.languages.length ? `<div class="hbars mt3">${D.languages.slice(0, 5).map((l, i) => `<div class="hbar in" style="--d:${.5 + i * .1}s"><span>${esc(l.name)}</span><div class="track"><div class="fill" style="--w:${Math.max(16, 100 * l.count / lmax)}%;--d:${.6 + i * .1}s">${compact(l.count)}</div></div></div>`).join("")}</div>` : ""}`, { cls: "light" });
 }
 
 // 17 — delegation
@@ -439,7 +459,7 @@ if (D.robots.sessions + D.robots.sdk_sessions > 20) {
     <div class="h2 in" style="--d:.1s">Not every session was you.</div>
     <div class="body in mt2" style="--d:.3s">Automations started</div>
     <div class="big pop" style="--d:.4s">${count(r.sessions + r.sdk_sessions)}</div>
-    <div class="body in" style="--d:.5s">sessions on your behalf${r.sdk_sessions ? ` (${fmt(r.sdk_sessions)} headless)` : ""}. We left them out of your stats.</div>
+    <div class="body in" style="--d:.5s">sessions on your behalf${(r.by_origin || []).length ? ` (${r.by_origin.map(o => o.name === "headless" ? `${fmt(o.count)} headless` : o.name === "codex exec" ? `${fmt(o.count)} via codex exec` : `${fmt(o.count)} via ${esc(o.name)}`).join(", ")})` : ""}. We left them out of your stats.</div>
     ${r.top.length ? `<div class="quote dark mono in mt2" style="--d:.8s;font-size:4cqw">${r.top.map(t => `“${esc(t.text.split("\n")[0].slice(0, 48))}” ×${fmt(t.count)}`).join("<br>")}</div>` : ""}`, { cls: "light" });
 }
 
