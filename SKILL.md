@@ -8,7 +8,7 @@ description: Use when the user asks for their AI Wrap / Claude Wrapped / Codex W
 ## Overview
 
 Builds a Spotify-Wrapped-style year in review of the user's **Claude Code** and
-**Codex** usage (whichever is installed, or both, with a lineup slide comparing them):
+**Codex** usage, plus Antigravity CLI (`agy`) data (experimental). It wraps whichever is installed; with several, a lineup slide compares them:
 about 20 animated story slides (top projects, tools, models, golden hour, streaks,
 most-repeated prompt, manners, tokens, code shipped, subagents, cost, AI
 personality, summary card). It reads only local files and needs no network
@@ -24,7 +24,7 @@ Invoke as: `/ai-wrap [year] [share] [png]`
 | Arg | Meaning | Default |
 |-----|---------|---------|
 | `year` | calendar year to wrap | current year |
-| `claude` / `codex` | wrap only one agent (`--source claude\|codex`) | both, if found |
+| `claude` / `codex` / `agy` | wrap only one agent (`--source claude\|codex\|agy`) | all found |
 | `share` | hide prompt excerpts and replace project names with "Project A, B, …" | off |
 | `png` | also export every slide as a 1080×1920 PNG (story format) | off |
 
@@ -81,8 +81,8 @@ If the user wants images *and* real project names, use `--png` without `--share`
 | Hide only prompt text | add `--private` |
 | Slide images | add `--png` (or `--png <dir>`) |
 | Raw stats | add `--json` |
-| Only one agent | add `--source claude` or `--source codex` |
-| Non-default config dirs | `--claude-dir <path>` / `CLAUDE_CONFIG_DIR`, `--codex-dir <path>` / `CODEX_HOME` |
+| Only one agent | add `--source claude`, `--source codex` or `--source agy` |
+| Non-default data dirs | `--claude-dir` / `CLAUDE_CONFIG_DIR`, `--codex-dir` / `CODEX_HOME`, `--agy-dir` |
 
 ## Common Mistakes
 
@@ -96,5 +96,9 @@ If the user wants images *and* real project names, use `--png` without `--share`
   paid far less. Codex records no costs, so GPT usage is priced from a rough rate table. Say so.
 - **Sharing without `--share` by accident.** The default deck contains real project
   names and a verbatim prompt.
+- **Trusting Antigravity numbers blindly.** The agy reader is built from community
+  descriptions of an undocumented format. If agy data was included and its totals
+  look implausible (e.g. prompts but zero tokens), say the agy figures may be
+  incomplete instead of presenting them as fact.
 - **PNG export failing.** `--png` needs Chrome, Chromium, Edge or Brave. If none is
   installed, deliver the HTML and say so.
