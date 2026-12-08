@@ -1,0 +1,3 @@
+interface:
+  display_name: "AI Wrap"
+  short_description: "Year-in-review slides of your Claude Code and Codex usage"

@@ -1,13 +1,14 @@
 ---
 name: ai-wrap
-description: Use when the user asks for their AI Wrap / Claude Wrapped / "Spotify Wrapped for Claude" / a year-in-review of their Claude Code usage, or wants shareable slides of their yearly Claude stats. Generates an animated story-slide deck (HTML) and optional 1080x1920 PNGs from the local Claude Code transcripts.
+description: Use when the user asks for their AI Wrap / Claude Wrapped / Codex Wrapped / "Spotify Wrapped for AI" / a year-in-review of their Claude Code or Codex usage, or wants shareable slides of their yearly AI-agent stats. Generates an animated story-slide deck (HTML) and optional 1080x1920 PNGs from the local Claude Code and Codex session history.
 ---
 
 # AI Wrap
 
 ## Overview
 
-Builds a Spotify-Wrapped-style year in review of the user's **Claude Code** usage:
+Builds a Spotify-Wrapped-style year in review of the user's **Claude Code** and
+**Codex** usage (whichever is installed, or both, with a lineup slide comparing them):
 about 20 animated story slides (top projects, tools, models, golden hour, streaks,
 most-repeated prompt, manners, tokens, code shipped, subagents, cost, AI
 personality, summary card). It reads only local files and needs no network
@@ -23,6 +24,7 @@ Invoke as: `/ai-wrap [year] [share] [png]`
 | Arg | Meaning | Default |
 |-----|---------|---------|
 | `year` | calendar year to wrap | current year |
+| `claude` / `codex` | wrap only one agent (`--source claude\|codex`) | both, if found |
 | `share` | hide prompt excerpts and replace project names with "Project A, B, …" | off |
 | `png` | also export every slide as a 1080×1920 PNG (story format) | off |
 
@@ -43,10 +45,16 @@ If the user wants images *and* real project names, use `--png` without `--share`
    and PNG export about 30–60 s. Use `--open` only when the user is at their machine
    and wants to see it.
 
+   **Running inside Codex:** the default sandbox lets the script read `~/.claude` and
+   `~/.codex`, but writing `~/ai-wrap/` and launching a browser for `--png` happen
+   outside the workspace. Request escalated permissions for that command, or pass
+   `--out <workspace>/ai-wrap-<year>.html` if the user prefers the file there.
+
 2. **Read the JSON** (`~/ai-wrap/ai-wrap-<year>.json`) and pick 6–8 highlights for
    your reply: prompts and hours together, #1 project, model of the year, golden
    hour, longest streak, most-repeated prompt, the most surprising manners stat,
-   personality. Report numbers exactly as written; don't round them differently.
+   personality. With both agents, add the `lineup` split. Report numbers exactly as
+   written; don't round them differently.
 
 3. **Check data coverage.** Claude Code deletes old transcripts (`cleanupPeriodDays`
    in `~/.claude/settings.json`). The helper backfills *prompt* stats from
@@ -73,16 +81,19 @@ If the user wants images *and* real project names, use `--png` without `--share`
 | Hide only prompt text | add `--private` |
 | Slide images | add `--png` (or `--png <dir>`) |
 | Raw stats | add `--json` |
-| Non-default config dir | `--claude-dir <path>` or `CLAUDE_CONFIG_DIR` |
+| Only one agent | add `--source claude` or `--source codex` |
+| Non-default config dirs | `--claude-dir <path>` / `CLAUDE_CONFIG_DIR`, `--codex-dir <path>` / `CODEX_HOME` |
 
 ## Common Mistakes
 
 - **Writing the deck into the user's project.** The default output is `~/ai-wrap/`;
   don't pass an `--out` inside a repo unless the user asks.
-- **Counting automation as the user.** Cron pings, loops and headless runs are
-  excluded on purpose and shown on their own slide. Don't add them back into "your" totals.
+- **Counting automation as the user.** Cron pings, loops, headless runs (`claude -p`,
+  `codex exec`) and Codex sessions driven by other apps (any originator that isn't
+  Codex itself, e.g. an assistant harness) are excluded on purpose and shown on their
+  own slide. Don't add them back into "your" totals.
 - **Treating cost as a bill.** It's an API-list-price equivalent; subscription users
-  paid far less. Say so.
+  paid far less. Codex records no costs, so GPT usage is priced from a rough rate table. Say so.
 - **Sharing without `--share` by accident.** The default deck contains real project
   names and a verbatim prompt.
 - **PNG export failing.** `--png` needs Chrome, Chromium, Edge or Brave. If none is
