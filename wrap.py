@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""AI Wrap — a year-in-review of your Claude Code usage, presented as story slides.
+
+Reads the local Claude Code transcripts (~/.claude/projects/**/*.jsonl), computes
+stats for one calendar year and writes a single self-contained HTML file.
+
+Usage:
+    python3 wrap.py                       # current year, writes ai-wrap-<year>.html
+    python3 wrap.py --year 2025 --name Sam --private --open
+
+Standard library only. Nothing leaves your machine.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import webbrowser
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TEMPLATE = HERE / "template.html"
+
+# --------------------------------------------------------------------------- helpers
+
+TS_CACHE: dict[str, dt.datetime] = {}
+
+
+def parse_ts(s):
+    """ISO timestamp (UTC, with Z) or epoch ms -> local naive datetime."""
+    if s is None:
+        return None
+    try:
+        if isinstance(s, (int, float)):
+            return dt.datetime.fromtimestamp(s / 1000)
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+    except Exception:
+        return None
+
+
+def project_name(cwd: str | None, fallback: str) -> str:
+    """Collapse worktrees and sub-dirs into a readable project name."""
+    if not cwd:
+        # directory names look like -Users-me-Projects-foo; take the tail
+        return fallback.strip("-").split("-")[-1] or "unknown"
+    p = cwd.rstrip("/")
+    if "/.claude/worktrees/" in p:
+        p = p.split("/.claude/worktrees/")[0]
+    elif "/worktrees/" in p:
+        tail = p.split("/worktrees/", 1)[1]
+        return tail.split("/")[0] or "unknown"
+    home_like = re.fullmatch(r"/(Users|home)/[^/]+", p) or p == str(Path.home())
+    if home_like:
+        return "~ (home)"
+    return os.path.basename(p) or p
+
+
+SKIP_PREFIXES = (
+    "<command-", "<local-command", "<task-notification", "<bash-", "<system-reminder",
+    "[Request interrupted", "Caveat:", "This session is being continued", "<user-prompt-submit-hook",
+    "Base directory for this skill", "<hc ", "Another Claude session",
+)
+
+LANG_BY_EXT = {
+    "py": "Python", "ts": "TypeScript", "tsx": "TypeScript", "js": "JavaScript", "jsx": "JavaScript",
+    "mjs": "JavaScript", "cjs": "JavaScript", "cs": "C#", "razor": "C#", "cshtml": "C#", "go": "Go",
+    "rs": "Rust", "java": "Java", "kt": "Kotlin", "swift": "Swift", "rb": "Ruby", "php": "PHP",
+    "c": "C", "h": "C", "cpp": "C++", "cc": "C++", "hpp": "C++", "md": "Markdown", "mdx": "Markdown",
+    "html": "HTML", "css": "CSS", "scss": "CSS", "vue": "Vue", "svelte": "Svelte", "sql": "SQL",
+    "sh": "Shell", "zsh": "Shell", "bash": "Shell", "ps1": "PowerShell", "json": "JSON",
+    "yml": "YAML", "yaml": "YAML", "toml": "TOML", "xml": "XML", "csproj": "XML", "xaml": "XAML",
+    "dart": "Dart", "lua": "Lua", "ex": "Elixir", "exs": "Elixir", "scala": "Scala", "r": "R",
+    "ipynb": "Jupyter", "tf": "Terraform", "dockerfile": "Docker", "graphql": "GraphQL", "proto": "Protobuf",
+}
+
+STOPWORDS = set("""
+a an the and or but if then else of to in on at by for with from as is are was were be been being it its
+this that these those i you he she we they me my your our their them us do does did done have has had not no
+yes so just can could would should will shall may might must also than too very there here what which who whom
+how when where why all any some each every more most other such only own same into over under again further
+once about above below up down out off between through during before after while because until both few nor
+let lets let's please pls thanks thank make sure use using now need want get got like one two new see still
+im i'm it's don't dont doesn't isn't can't cant ok okay yeah via etc
+der die das und oder aber wenn dann sonst von zu im in am an auf für mit aus als ist sind war waren sein es
+dies diese dieser dieses ich du er sie wir ihr mich mir dich dir uns euch nicht kein keine ja nein so auch
+noch nur schon sehr hier da was wer wie wo warum alle jede jeder mehr bitte danke mal den dem des ein eine
+einen einem einer eines bei nach vor um durch über unter zum zur wird werden wurde kann können soll sollte
+muss müssen hat haben habe gibt jetzt dass
+""".split())
+
+POLITE = re.compile(r"\b(please|pls|plz|bitte)\b", re.I)
+THANKS = re.compile(r"\b(thanks|thank you|thx|ty|danke|merci)\b", re.I)
+SWEAR = re.compile(r"\b(fuck\w*|shit\w*|damn\w*|wtf|crap|scheiße\w*|scheisse\w*|verdammt\w*|kacke|mist)\b", re.I)
+ABS_RIGHT = re.compile(r"you'?re absolutely right|du hast völlig recht|du hast absolut recht", re.I)
+WORD = re.compile(r"[a-zA-ZäöüÄÖÜß][a-zA-ZäöüÄÖÜß\-']{2,}")
+BASH_SPLIT = re.compile(r"&&|\|\||;|\|")
+NOISE = re.compile(r"```.*?```|`[^`]*`|https?://\S+|\S*[/\\]\S*|\S+\.\w{1,5}\b|<[^>]+>", re.S)
+
+
+def prompt_text(content):
+    if isinstance(content, str):
+        return content, 0
+    if isinstance(content, list):
+        texts, imgs = [], 0
+        for c in content:
+            if not isinstance(c, dict):
+                continue
+            t = c.get("type")
+            if t == "tool_result":
+                return None, 0
+            if t == "text":
+                texts.append(c.get("text", ""))
+            elif t == "image":
+                imgs += 1
+        return "\n".join(texts), imgs
+    return None, 0
+
+
+# --------------------------------------------------------------------------- per-file scan
+
+
+def scan_file(args):
+    """Return a compact list of events from one transcript file (runs in a worker)."""
+    path, year = args
+    ystr = str(year)
+    is_sub = "/subagents/" in path
+    dirname = Path(path).parent.name if not is_sub else Path(path).parent.parent.parent.name
+    out = {
+        "asst": [],       # (msgid, ts_iso, model, in, out, cache_read, cache_create, session, think_ms)
+        "tools": [],      # (tool_id, name, ts_iso, detail)
+        "prompts": [],    # (uuid, ts_iso, session, text, images, entry)
+        "cmds": [],       # (uuid, ts_iso, slash-command)
+        "interrupts": [],  # uuid
+        "compactions": [],  # uuid
+        "abs_right": [],  # msg ids
+        "cost": {},       # session -> cost-state
+        "sessions": {},   # session -> {project, sub, entry, first, last}
+        "events": [],     # (session, ts_iso)  any timestamped activity, for active time
+    }
+    cwd = None
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    with fh:
+        for line in fh:
+            # cheap pre-filter: skip giant request blobs and bookkeeping records
+            head = line[:160]
+            if '"api-request' in head or '"file-history' in head or '"queue-operation' in head:
+                continue
+            if ystr not in line and '"cost-state"' not in head:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            t = d.get("type")
+            if t == "cost-state":
+                out["cost"][d.get("sessionId")] = {
+                    "total": d.get("totalCostUSD") or 0,
+                    "models": {m: (u.get("costUSD") or 0) for m, u in (d.get("modelUsage") or {}).items()},
+                    "start": d.get("startTime"),
+                }
+                continue
+            if t not in ("user", "assistant"):
+                continue
+            ts = d.get("timestamp")
+            if not ts or not ts.startswith(ystr[:3]):
+                continue
+            sess = d.get("sessionId") or d.get("session_id") or Path(path).stem
+            if d.get("cwd") and not cwd:
+                cwd = d["cwd"]
+            if not is_sub:  # subagent files share the parent's sessionId
+                s = out["sessions"].setdefault(sess, {"cwd": None, "entry": None})
+                if d.get("cwd") and not s["cwd"]:
+                    s["cwd"] = d["cwd"]
+                if d.get("entrypoint") and not s["entry"]:
+                    s["entry"] = d["entrypoint"]
+            msg = d.get("message") or {}
+            if t == "assistant":
+                model = msg.get("model") or "?"
+                if model == "<synthetic>":
+                    continue
+                if not is_sub:
+                    out["events"].append((sess, ts))
+                u = msg.get("usage") or {}
+                mid = msg.get("id") or d.get("uuid")
+                out["asst"].append((
+                    mid, ts, model, u.get("input_tokens") or 0, u.get("output_tokens") or 0,
+                    u.get("cache_read_input_tokens") or 0, u.get("cache_creation_input_tokens") or 0,
+                    sess, d.get("thinkingDurationMs") or 0, is_sub,
+                ))
+                for c in msg.get("content") or []:
+                    if not isinstance(c, dict):
+                        continue
+                    if c.get("type") == "tool_use":
+                        out["tools"].append((c.get("id") or mid, c.get("name") or "?", ts, tool_detail(c), sess))
+                    elif c.get("type") == "text" and not is_sub:
+                        if ABS_RIGHT.search(c.get("text") or ""):
+                            out["abs_right"].append(mid)
+                continue
+            # user record
+            if d.get("isSidechain") or is_sub:
+                continue
+            text, imgs = prompt_text(msg.get("content"))
+            if text is None:
+                continue
+            out["events"].append((sess, ts))
+            uid = d.get("uuid") or f"{sess}:{ts}"
+            stripped = text.lstrip()
+            if stripped.startswith("[Request interrupted"):
+                out["interrupts"].append(uid)
+                continue
+            if stripped.startswith("This session is being continued") or d.get("isCompactSummary"):
+                out["compactions"].append(uid)
+                continue
+            m = re.search(r"<command-name>(/[^<\s]+)</command-name>", text[:400])
+            if m:
+                out["cmds"].append((uid, ts, m.group(1)))
+                continue
+            if d.get("isMeta"):
+                continue
+            origin = d.get("origin") or {}
+            if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+                continue
+            if d.get("promptSource") in ("system", "sdk"):
+                continue
+            if stripped.startswith(SKIP_PREFIXES) or not stripped and not imgs:
+                continue
+            out["prompts"].append((uid, ts, sess, text[:4000], imgs, len(text)))
+    for sess, s in out["sessions"].items():
+        s["project"] = project_name(s["cwd"] or cwd, dirname)
+        del s["cwd"]
+    return out
+
+
+def tool_detail(c):
+    """Small, tool-specific payload for later aggregation."""
+    name = c.get("name") or ""
+    inp = c.get("input") or {}
+    if not isinstance(inp, dict):
+        return None
+    if name in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
+        added = removed = 0
+        if name == "Edit":
+            added = count_lines(inp.get("new_string"))
+            removed = count_lines(inp.get("old_string"))
+        elif name == "MultiEdit":
+            for e in inp.get("edits") or []:
+                added += count_lines(e.get("new_string"))
+                removed += count_lines(e.get("old_string"))
+        elif name == "Write":
+            added = count_lines(inp.get("content"))
+        return {"file": inp.get("file_path") or inp.get("notebook_path"), "add": added, "rm": removed}
+    if name == "Bash":
+        cmd = inp.get("command") or ""
+        progs = []
+        for seg in BASH_SPLIT.split(cmd[:2000]):
+            words = seg.strip().split()
+            while words and ("=" in words[0] or words[0] in ("sudo", "time", "env", "nohup", "exec", "(", "{")):
+                words = words[1:]
+            if words:
+                w = os.path.basename(words[0].strip("()'\"`"))
+                if w and re.fullmatch(r"[\w.+-]{1,30}", w):
+                    progs.append(w)
+        return {"progs": progs[:6]}
+    if name in ("Agent", "Task"):
+        return {"type": inp.get("subagent_type") or "general-purpose", "model": inp.get("model")}
+    if name == "Skill":
+        return {"skill": inp.get("skill") or inp.get("command")}
+    if name == "Read":
+        return {"file": inp.get("file_path")}
+    return None
+
+
+def count_lines(s):
+    if not s:
+        return 0
+    return s.count("\n") + (0 if s.endswith("\n") else 1)
+
+
+# --------------------------------------------------------------------------- aggregation
+
+# Rough public list prices in $ per million tokens (input, output). Used only when a
+# session has no recorded cost; calibrated against recorded costs when available.
+PRICES = {
+    "opus": (5.0, 25.0), "sonnet": (3.0, 15.0), "haiku": (1.0, 5.0), "fable": (15.0, 75.0),
+}
+LEGACY_OPUS = (15.0, 75.0)  # Opus 4.0 / 4.1
+
+
+def price_for(model: str):
+    m = model.lower()
+    if "opus-4-1" in m or "opus-4-2025" in m or "opus-4-0" in m or "claude-3-opus" in m:
+        return LEGACY_OPUS
+    for k, v in PRICES.items():
+        if k in m:
+            return v
+    return PRICES["sonnet"]
+
+
+def est_cost(model, i, o, cr, cc):
+    pin, pout = price_for(model)
+    return (i * pin + o * pout + cr * pin * 0.1 + cc * pin * 1.25) / 1e6
+
+
+def pretty_model(m: str) -> str:
+    m = re.sub(r"-\d{8}$", "", m.replace("claude-", ""))
+    parts = m.split("-")
+    fam = None
+    nums = []
+    for p in parts:
+        if p.isdigit():
+            nums.append(p)
+        elif fam is None:
+            fam = p
+    if fam is None:
+        return m
+    if fam[0].isdigit():  # claude-3-5-sonnet style
+        return m.title()
+    return f"{fam.title()} {'.'.join(nums)}".strip()
+
+
+def model_family(m: str) -> str:
+    for k in ("opus", "sonnet", "haiku", "fable"):
+        if k in m.lower():
+            return k.title()
+    return "Other"
+
+
+def streak(days: set[dt.date]):
+    best = cur = 0
+    best_end = None
+    prev = None
+    for d in sorted(days):
+        cur = cur + 1 if prev and (d - prev).days == 1 else 1
+        if cur > best:
+            best, best_end = cur, d
+        prev = d
+    start = best_end - dt.timedelta(days=best - 1) if best_end else None
+    return best, start, best_end
+
+
+def aggregate(results, year, private, hide_projects=False):
+    seen_msg, seen_tool, seen_prompt = set(), set(), set()
+    sessions = {}
+    model_tokens = collections.defaultdict(lambda: [0, 0, 0, 0, 0])  # in,out,cr,cc,msgs
+    model_first = {}
+    month_tokens = collections.Counter()
+    tool_counts = collections.Counter()
+    bash_progs = collections.Counter()
+    langs = collections.Counter()
+    file_edits = collections.Counter()
+    files_touched = set()
+    files_read = set()
+    lines_add = lines_rm = 0
+    agents = collections.Counter()
+    agent_models = collections.Counter()
+    skills = collections.Counter()
+    slash = collections.Counter()
+    think_ms = 0
+    interrupts = set()
+    compactions = set()
+    abs_right = set()
+    prompts = []
+    cost_states = {}
+    est_by_session = collections.defaultdict(float)
+    sess_events = collections.defaultdict(list)
+
+    for r in results:
+        for sid, s in r["sessions"].items():
+            cur = sessions.setdefault(sid, dict(s))
+            if not cur.get("entry") and s.get("entry"):
+                cur["entry"] = s["entry"]
+        cost_states.update(r["cost"])
+        for sess, ts in r["events"]:
+            sess_events[sess].append(ts)
+        for (mid, ts, model, i, o, cr, cc, sess, tms, sub) in r["asst"]:
+            if mid in seen_msg:
+                continue
+            seen_msg.add(mid)
+            t = parse_ts(ts)
+            if not t or t.year != year:
+                continue
+            mt = model_tokens[model]
+            mt[0] += i; mt[1] += o; mt[2] += cr; mt[3] += cc; mt[4] += 1
+            if model not in model_first or t < model_first[model]:
+                model_first[model] = t
+            month_tokens[t.month] += o
+            think_ms += tms
+            est_by_session[sess] += est_cost(model, i, o, cr, cc)
+        for (tid, name, ts, det, sess) in r["tools"]:
+            if tid in seen_tool:
+                continue
+            seen_tool.add(tid)
+            t = parse_ts(ts)
+            if not t or t.year != year:
+                continue
+            tool_counts[name] += 1
+            if not det:
+                continue
+            if name == "Bash":
+                bash_progs.update(det["progs"])
+            elif name in ("Agent", "Task"):
+                agents[det["type"]] += 1
+                if det.get("model"):
+                    agent_models[det["model"]] += 1
+            elif name == "Skill" and det.get("skill"):
+                skills[det["skill"]] += 1
+            elif name == "Read" and det.get("file"):
+                files_read.add(det["file"])
+            elif det.get("file"):
+                f = det["file"]
+                files_touched.add(f)
+                file_edits[f] += 1
+                lines_add += det["add"]
+                lines_rm += det["rm"]
+                base = os.path.basename(f).lower()
+                ext = "dockerfile" if base.startswith("dockerfile") else base.rsplit(".", 1)[-1] if "." in base else ""
+                if ext in LANG_BY_EXT:
+                    langs[LANG_BY_EXT[ext]] += 1
+        for (uid, ts, cmd) in r["cmds"]:
+            if uid in seen_prompt:
+                continue
+            seen_prompt.add(uid)
+            t = parse_ts(ts)
+            if t and t.year == year:
+                slash[cmd] += 1
+        for uid in r["interrupts"]:
+            interrupts.add(uid)
+        for uid in r["compactions"]:
+            compactions.add(uid)
+        for mid in r["abs_right"]:
+            abs_right.add(mid)
+        for p in r["prompts"]:
+            if p[0] in seen_prompt:
+                continue
+            seen_prompt.add(p[0])
+            t = parse_ts(p[1])
+            if t and t.year == year:
+                prompts.append((t, p[2], p[3], p[4], p[5]))
+
+    # ---- automated / scheduled prompts: the same one-prompt session repeated many times
+    by_session = collections.defaultdict(list)
+    for p in prompts:
+        by_session[p[1]].append(p)
+    solo_texts = collections.Counter()
+    for sid, ps in by_session.items():
+        if len(ps) == 1:
+            solo_texts[ps[0][2].strip().lower()[:200]] += 1
+    robot_texts = {txt for txt, n in solo_texts.items() if n >= 25}
+    robot_sessions = {sid for sid, ps in by_session.items()
+                      if len(ps) == 1 and ps[0][2].strip().lower()[:200] in robot_texts}
+    sdk_sessions = {sid for sid, s in sessions.items() if (s.get("entry") or "").startswith("sdk")}
+    robot_count = collections.Counter()
+    for sid in robot_sessions:
+        robot_count[by_session[sid][0][2].strip()[:60]] += 1
+    excluded = robot_sessions | sdk_sessions
+    human = sorted((p for p in prompts if p[1] not in excluded), key=lambda p: p[0])
+
+    # ---- sessions: active time from event gaps (cap 10 min), concurrency by minute
+    IDLE = 600
+    sess_info = {}
+    minute_load = collections.Counter()
+    for sid, evs in sess_events.items():
+        if sid in excluded:
+            continue
+        times = sorted(t for t in (parse_ts(e) for e in evs) if t and t.year == year)
+        if not times:
+            continue
+        active = 0.0
+        minutes = {int(times[0].timestamp() // 60)}
+        for a, b in zip(times, times[1:]):
+            gap = (b - a).total_seconds()
+            if gap <= IDLE:
+                active += gap
+                m0, m1 = int(a.timestamp() // 60), int(b.timestamp() // 60)
+                minutes.update(range(m0, m1 + 1))
+            else:
+                minutes.add(int(b.timestamp() // 60))
+        for m in minutes:
+            minute_load[m] += 1
+        sess_info[sid] = {"start": times[0], "end": times[-1], "active": active,
+                          "project": sessions.get(sid, {}).get("project", "?")}
+
+    prompts_per_session = collections.Counter(p[1] for p in human)
+    real_sessions = {sid for sid in sess_info if prompts_per_session[sid] > 0}
+
+    # ---- time patterns
+    hours = [0] * 24
+    weekdays = [0] * 7
+    months = [0] * 12
+    day_prompts = collections.Counter()
+    day_sessions = collections.defaultdict(set)
+    for t, sid, *_ in human:
+        hours[t.hour] += 1
+        weekdays[t.weekday()] += 1
+        months[t.month - 1] += 1
+        day_prompts[t.date()] += 1
+        day_sessions[t.date()].add(sid)
+    active_days = set(day_prompts)
+    best_streak, streak_start, streak_end = streak(active_days)
+    busiest_day = max(day_prompts, key=day_prompts.get) if day_prompts else None
+
+    # ---- projects
+    proj_prompts = collections.Counter()
+    proj_sessions = collections.defaultdict(set)
+    proj_active = collections.Counter()
+    for t, sid, *_ in human:
+        proj = sessions.get(sid, {}).get("project", "?")
+        proj_prompts[proj] += 1
+        proj_sessions[proj].add(sid)
+    for sid in real_sessions:
+        proj_active[sess_info[sid]["project"]] += sess_info[sid]["active"]
+    top_projects = [
+        {"name": p, "prompts": n, "sessions": len(proj_sessions[p]), "hours": round(proj_active[p] / 3600, 1)}
+        for p, n in proj_prompts.most_common(5)
+    ]
+
+    # ---- marathon + concurrency
+    marathon = None
+    if real_sessions:
+        sid = max(real_sessions, key=lambda s: sess_info[s]["active"])
+        si = sess_info[sid]
+        marathon = {"hours": round(si["active"] / 3600, 1), "project": si["project"],
+                    "date": si["start"].strftime("%b %-d"), "prompts": prompts_per_session[sid],
+                    "span_hours": round((si["end"] - si["start"]).total_seconds() / 3600, 1)}
+    peak_parallel = None
+    if minute_load:
+        m, n = max(minute_load.items(), key=lambda kv: (kv[1], -kv[0]))
+        when = dt.datetime.fromtimestamp(m * 60)
+        peak_parallel = {"count": n, "when": when.strftime("%b %-d, %H:%M")}
+    focus_minutes = len(minute_load)  # union of active minutes across all sessions
+    claude_hours = sum(sess_info[s]["active"] for s in sess_info) / 3600
+
+    # ---- prompts & words
+    words = collections.Counter()
+    total_words = 0
+    polite = thanks = swears = questions = images = 0
+    repeated = collections.Counter()
+    longest = 0
+    lengths = []
+    for t, sid, text, imgs, full_len in human:
+        images += imgs
+        ws = WORD.findall(text)
+        if full_len <= len(text):  # skip huge pastes: count what you actually wrote
+            total_words += len(ws)
+        lengths.append(full_len)
+        longest = max(longest, full_len)
+        if full_len < 1500:  # long pastes are mostly logs / specs, keep word cloud personal
+            for w in WORD.findall(NOISE.sub(" ", text)):
+                lw = w.lower().strip("-'")
+                if lw not in STOPWORDS and len(lw) > 2 and not lw.isdigit():
+                    words[lw] += 1
+        polite += len(POLITE.findall(text))
+        thanks += len(THANKS.findall(text))
+        swears += len(SWEAR.findall(text))
+        if text.rstrip().endswith("?"):
+            questions += 1
+        short = " ".join(text.strip().lower().split())
+        if 0 < len(short) <= 40:
+            repeated[short] += 1
+    lengths.sort()
+    median_len = lengths[len(lengths) // 2] if lengths else 0
+
+    # ---- models
+    total_out = sum(v[1] for v in model_tokens.values())
+    total_in = sum(v[0] + v[2] + v[3] for v in model_tokens.values())
+    fam_msgs = collections.Counter()
+    for m, v in model_tokens.items():
+        fam_msgs[model_family(m)] += v[4]
+    models = sorted(
+        ({"id": m, "name": pretty_model(m), "family": model_family(m), "msgs": v[4], "out": v[1],
+          "first": model_first[m].strftime("%b %-d")} for m, v in model_tokens.items() if v[4] >= 20),
+        key=lambda x: -x["msgs"])
+    journey = sorted(
+        ({"name": pretty_model(m), "first": model_first[m]} for m, v in model_tokens.items() if v[4] >= 50),
+        key=lambda x: x["first"])
+    journey_out = []
+    seen_names = set()
+    for j in journey:
+        if j["name"] in seen_names:
+            continue
+        seen_names.add(j["name"])
+        journey_out.append({"name": j["name"], "first": j["first"].strftime("%b %-d")})
+
+    # ---- cost: use recorded cost where the session has one, else calibrated estimate
+    recorded = est_of_recorded = 0.0
+    for sid, cs in cost_states.items():
+        if sid in est_by_session and cs["total"]:
+            recorded += cs["total"]
+            est_of_recorded += est_by_session[sid]
+    calib = recorded / est_of_recorded if est_of_recorded > 1 else 1.0
+    calib = min(max(calib, 0.3), 3.0)
+    cost = 0.0
+    for sid, e in est_by_session.items():
+        cs = cost_states.get(sid)
+        cost += cs["total"] if cs and cs["total"] else e * calib
+
+    # ---- archetype
+    total_p = max(len(human), 1)
+    night = sum(hours[h] for h in (22, 23, 0, 1, 2, 3, 4)) / total_p
+    early = sum(hours[h] for h in (5, 6, 7, 8)) / total_p
+    weekend = (weekdays[5] + weekdays[6]) / total_p
+    n_sess = max(len(real_sessions), 1)
+    subagents_total = sum(agents.values())
+    archetypes = [
+        ("The Conductor", "You don't code with one Claude. You run an orchestra.",
+         (subagents_total / n_sess) / 1.5 + ((peak_parallel or {}).get("count", 0) / 6)),
+        ("The Night Owl", "Your best ideas show up after the city goes quiet.", night / 0.18),
+        ("The Early Bird", "Shipping before the coffee's even cooled.", early / 0.12),
+        ("The Weekend Warrior", "Saturdays are for side projects.", weekend / 0.2),
+        ("The Marathoner", "Long sessions, deep focus, no tab-switching.",
+         (claude_hours / n_sess) / 1.2),
+        ("The Diplomat", "Please and thank you, every single time.", ((polite + thanks) / total_p) / 0.12),
+        ("The Polyglot", "Languages? You collect them.", len([l for l, n in langs.items() if n >= 20]) / 7),
+        ("The Speedrunner", "Short prompts. Fast loops. Next.", (40 / max(median_len, 1)) if median_len else 0),
+    ]
+    archetypes.sort(key=lambda a: -a[2])
+    archetype = {"name": archetypes[0][0], "tagline": archetypes[0][1],
+                 "runners": [a[0] for a in archetypes[1:3]]}
+
+    first_prompt = None
+    if human:
+        t, sid, text, *_ = human[0]
+        first_prompt = {"when": t.strftime("%b %-d at %H:%M"),
+                        "project": sessions.get(sid, {}).get("project", "?"),
+                        "text": None if private else " ".join(text.split())[:180]}
+
+    peak_hour = max(range(24), key=lambda h: hours[h]) if human else None
+    peak_month = max(range(12), key=lambda m: months[m]) if human else None
+
+    top_repeated = [{"text": t, "count": n} for t, n in repeated.most_common(5) if n >= 3]
+    if private:
+        top_repeated = [x for x in top_repeated if len(x["text"]) <= 20]
+
+    jan1 = dt.date(year, 1, 1)
+    ndays = (dt.date(year + 1, 1, 1) - jan1).days
+    days = [day_prompts.get(jan1 + dt.timedelta(i), 0) for i in range(ndays)]
+
+    if hide_projects:
+        alias = {}
+        for p in [x["name"] for x in top_projects] + list(proj_prompts):
+            alias.setdefault(p, f"Project {chr(65 + len(alias))}" if len(alias) < 26 else f"Project {len(alias) + 1}")
+        for x in top_projects:
+            x["name"] = alias[x["name"]]
+        if marathon:
+            marathon["project"] = alias.get(marathon["project"], "a project")
+        if first_prompt:
+            first_prompt["project"] = alias.get(first_prompt["project"], "a project")
+        words_hidden = {w.lower() for p in proj_prompts for w in re.split(r"[-_. ]", p)}
+        words = collections.Counter({w: c for w, c in words.items() if w not in words_hidden})
+
+    edited_top = [{"name": os.path.basename(f), "count": n} for f, n in file_edits.most_common(1)]
+
+    return {
+        "year": year,
+        "generated": dt.datetime.now().strftime("%Y-%m-%d"),
+        "totals": {
+            "prompts": len(human),
+            "sessions": len(real_sessions),
+            "projects": len(proj_prompts),
+            "active_days": len(active_days),
+            "focus_hours": round(focus_minutes / 60),
+            "claude_hours": round(claude_hours),
+            "output_tokens": total_out,
+            "input_tokens": total_in,
+            "assistant_msgs": sum(v[4] for v in model_tokens.values()),
+            "tool_calls": sum(tool_counts.values()),
+            "think_hours": round(think_ms / 3_600_000, 1),
+            "cost": round(cost),
+            "words_typed": total_words,
+            "images": images,
+        },
+        "first_prompt": first_prompt,
+        "top_projects": top_projects,
+        "tools": [{"name": n, "count": c} for n, c in tool_counts.most_common(6)],
+        "bash": [{"name": n, "count": c} for n, c in bash_progs.most_common(6)],
+        "models": models[:6],
+        "model_families": [{"name": n, "count": c} for n, c in fam_msgs.most_common()],
+        "journey": journey_out,
+        "days": days,
+        "hours": hours,
+        "weekdays": weekdays,
+        "months": months,
+        "month_tokens": [month_tokens.get(i + 1, 0) for i in range(12)],
+        "peak_hour": peak_hour,
+        "peak_month": peak_month,
+        "busiest_day": busiest_day and {
+            "date": busiest_day.strftime("%A, %B %-d"), "prompts": day_prompts[busiest_day],
+            "sessions": len(day_sessions[busiest_day])},
+        "streak": {"days": best_streak,
+                   "from": streak_start and streak_start.strftime("%b %-d"),
+                   "to": streak_end and streak_end.strftime("%b %-d")},
+        "marathon": marathon,
+        "peak_parallel": peak_parallel,
+        "words": [{"word": w, "count": c} for w, c in words.most_common(24)],
+        "repeated": top_repeated,
+        "manners": {"please": polite, "thanks": thanks, "swears": swears, "questions": questions,
+                    "interrupts": len(interrupts), "abs_right": len(abs_right)},
+        "prompt_len": {"median": median_len, "longest": longest},
+        "code": {"added": lines_add, "removed": lines_rm, "files": len(files_touched),
+                 "files_read": len(files_read), "most_edited": edited_top[0] if edited_top else None},
+        "languages": [{"name": n, "count": c} for n, c in langs.most_common(6)],
+        "agents": {"total": subagents_total,
+                   "types": [{"name": n, "count": c} for n, c in agents.most_common(5)],
+                   "models": [{"name": n, "count": c} for n, c in agent_models.most_common(4)]},
+        "skills": [{"name": n, "count": c} for n, c in skills.most_common(5)],
+        "slash": [{"name": n, "count": c} for n, c in slash.most_common(6)],
+        "compactions": len(compactions),
+        "robots": {"sessions": len(robot_sessions), "sdk_sessions": len(sdk_sessions),
+                   "top": [{"text": t if not private or len(t) <= 20 else "…", "count": c}
+                           for t, c in robot_count.most_common(2)]},
+        "archetype": archetype,
+        "traits": {"night": round(night * 100), "weekend": round(weekend * 100), "early": round(early * 100)},
+    }
+
+
+# --------------------------------------------------------------------------- main
+
+
+def default_name():
+    for cmd in (["git", "config", "--global", "user.name"],):
+        try:
+            n = subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout.strip()
+            if n:
+                return n.split()[0]
+        except Exception:
+            pass
+    return os.environ.get("USER", "friend")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Your year with Claude, wrapped.")
+    ap.add_argument("--year", type=int, default=dt.date.today().year)
+    ap.add_argument("--claude-dir", default=os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+    ap.add_argument("--name", default=None, help="name shown on the slides (default: git user.name)")
+    ap.add_argument("--out", default=None, help="output HTML path (default: ai-wrap-<year>.html)")
+    ap.add_argument("--private", action="store_true", help="hide prompt excerpts (for sharing)")
+    ap.add_argument("--hide-projects", action="store_true", help="replace project names with Project A, B, …")
+    ap.add_argument("--share", action="store_true", help="shorthand for --private --hide-projects")
+    ap.add_argument("--json", action="store_true", help="also write the raw stats as JSON")
+    ap.add_argument("--open", action="store_true", help="open the result in your browser")
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    a = ap.parse_args()
+
+    root = Path(a.claude_dir).expanduser() / "projects"
+    if not root.is_dir():
+        sys.exit(f"No Claude Code transcripts found at {root}")
+    files = [str(p) for p in root.rglob("*.jsonl")]
+    print(f"Scanning {len(files):,} transcripts in {root} …", file=sys.stderr)
+
+    results = []
+    with ProcessPoolExecutor(max_workers=a.workers) as ex:
+        for i, r in enumerate(ex.map(scan_file, [(f, a.year) for f in files], chunksize=32)):
+            results.append(r)
+            if i % 1000 == 0:
+                print(f"  {i:,}/{len(files):,}", file=sys.stderr)
+
+    stats = aggregate(results, a.year, a.private or a.share, a.hide_projects or a.share)
+    stats["name"] = a.name or default_name()
+    stats["private"] = a.private or a.share
+    if stats["totals"]["prompts"] == 0:
+        sys.exit(f"No prompts found for {a.year}. Try --year.")
+
+    out = Path(a.out or f"ai-wrap-{a.year}.html")
+    if a.json:
+        out.with_suffix(".json").write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
+    html = TEMPLATE.read_text(encoding="utf-8")
+    payload = json.dumps(stats, ensure_ascii=False).replace("</", "<\\/")
+    out.write_text(html.replace("/*__WRAP_DATA__*/null", payload), encoding="utf-8")
+    print(f"Wrote {out.resolve()}", file=sys.stderr)
+    if a.open:
+        webbrowser.open(out.resolve().as_uri())
+
+
+if __name__ == "__main__":
+    main()

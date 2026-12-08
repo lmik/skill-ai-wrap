@@ -1,0 +1,5 @@
+# generated wraps contain personal usage data
+ai-wrap-*.html
+ai-wrap-*.json
+__pycache__/
+.DS_Store
