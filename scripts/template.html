@@ -238,12 +238,12 @@ function deco(kind, p) {
 const T = D.totals;
 /* wording adapts to the agents you actually used */
 const LU = D.lineup && D.lineup.length ? D.lineup : [{ name: "Claude Code" }];
-const SHORT = { "Claude Code": "Claude", "Codex": "Codex" };
+const SHORT = { "Claude Code": "Claude", "Codex": "Codex", "Antigravity": "Antigravity" };
 const SOLO = LU.length === 1;
 const AI = SOLO ? (SHORT[LU[0].name] || LU[0].name) : "your agents";
 const AI_CAP = SOLO ? AI : "Your agents";
 const AI_POSS = SOLO ? `${AI}'s` : "Your agents'";
-const AI_MANY = SOLO ? ({ Claude: "Claudes", Codex: "Codex agents" }[AI] || "agents") : "agents";
+const AI_MANY = SOLO ? ({ Claude: "Claudes", Codex: "Codex agents", Antigravity: "Antigravity agents" }[AI] || "agents") : "agents";
 const slides = [];
 const add = (pal, decoKind, html, opts = {}) => slides.push({ p: P[pal], decoKind, html, ...opts });
 
@@ -306,7 +306,7 @@ if (D.tools.length) {
   add("black", "grid", `
     <div class="kicker in">${AI_POSS} most-played tools</div>
     <ol class="rank mt1">${D.tools.slice(0, 5).map((t, i) => `<li class="in" style="--d:${.15 + i * .12}s"><span class="n">${i + 1}</span><span class="t">${esc(t.name)}</span><span class="v">${compact(t.count)}</span></li>`).join("")}</ol>
-    <div class="body in mt3" style="--d:.9s">${fmt(T.tool_calls)} tool calls in total.${b ? ` Favorite shell command: <b class="accent mono">${esc(b.name)}</b>, run ${fmt(b.count)} times.` : ""}</div>`);
+    <div class="body in mt3" style="--d:.9s">${fmt(T.tool_calls)} tool calls in total.${b ? ` Favorite shell command: <b class="accent mono">${esc(b.name)}</b>, run ${fmt(b.count)} time${b.count === 1 ? "" : "s"}.` : ""}</div>`);
 }
 
 // 7 — models
