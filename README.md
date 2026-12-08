@@ -7,6 +7,7 @@ transcripts and turns them into a story deck of about 20 animated slides in one 
 python3 wrap.py --open             # this year → ai-wrap-<year>.html
 python3 wrap.py --year 2025        # another year
 python3 wrap.py --share            # hides prompt text and project names, for sharing
+python3 wrap.py --png              # also export every slide as a 1080x1920 PNG (needs Chrome/Chromium/Edge)
 ```
 
 Requires Python 3.10+ and nothing else (standard library only). Everything stays on your machine.

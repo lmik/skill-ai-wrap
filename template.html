@@ -157,6 +157,10 @@ body { display: grid; place-items: center; -webkit-font-smoothing: antialiased; 
 @keyframes blink { 50% { opacity: .2; } }
 .replay { border: 0; font-family: inherit; }
 
+/* export mode (?export): fixed 540x960 story frame, no chrome */
+.export .stage { position: absolute; top: 0; left: 0; width: 540px; height: 960px; max-height: none; border-radius: 0; box-shadow: none; }
+.export .hint, .export #play, .export .nav { display: none; }
+
 /* decorative motion */
 .float { animation: float 14s ease-in-out infinite alternate; }
 .spin { animation: spin 40s linear infinite; }
@@ -177,6 +181,7 @@ body { display: grid; place-items: center; -webkit-font-smoothing: antialiased; 
 </div>
 <script>
 const D = /*__WRAP_DATA__*/null;
+if (/[?&]export\b/.test(location.search)) document.documentElement.classList.add("export");
 
 /* ---------------------------------------------------------------- utils */
 const nf = new Intl.NumberFormat("en-US");

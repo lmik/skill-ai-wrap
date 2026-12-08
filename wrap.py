@@ -777,6 +777,96 @@ def default_name():
     return os.environ.get("USER", "friend")
 
 
+BROWSERS = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "msedge",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+]
+
+
+def find_browser():
+    import shutil
+    for b in BROWSERS:
+        p = b if os.path.isfile(b) else shutil.which(b)
+        if p:
+            return p
+    return None
+
+
+def export_pngs(html: Path, outdir: Path, year: int):
+    """Render each slide to a 1080x1920 PNG with a headless Chromium-family browser."""
+    browser = find_browser()
+    if not browser:
+        sys.exit("--png needs Chrome, Chromium, Edge or Brave installed.")
+    outdir.mkdir(parents=True, exist_ok=True)
+    base = [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-prefers-reduced-motion",
+            "--force-device-scale-factor=2", "--window-size=540,1200", "--virtual-time-budget=4000"]
+    url = html.resolve().as_uri() + "?export"
+    dom = subprocess.run(base + ["--dump-dom", url], capture_output=True, text=True, timeout=120).stdout
+    n = len(re.findall(r'<section class="slide (?!\$)', dom))  # skip the JS template literal
+    if not n:
+        sys.exit("Could not render the deck for PNG export.")
+
+    def shot(i):
+        raw = outdir / f".raw-{i:02d}.png"
+        subprocess.run(base + [f"--screenshot={raw}", f"{url}#{i}"], capture_output=True, timeout=120)
+        return raw
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        raws = list(ex.map(shot, range(1, n + 1)))
+    for i, raw in enumerate(raws, 1):
+        dst = outdir / f"ai-wrap-{year}-{i:02d}.png"
+        crop_png(raw, dst, 1080, 1920)
+        raw.unlink(missing_ok=True)
+    print(f"Wrote {n} slides to {outdir.resolve()}", file=sys.stderr)
+
+
+def crop_png(src: Path, dst: Path, w: int, h: int):
+    """Crop the top-left w x h of an 8-bit RGB/RGBA PNG (stdlib only)."""
+    import struct
+    import zlib
+    data = src.read_bytes()
+    pos, chunks = 8, []
+    while pos < len(data):
+        ln, typ = struct.unpack(">I4s", data[pos:pos + 8])
+        chunks.append((typ, data[pos + 8:pos + 8 + ln]))
+        pos += 12 + ln
+    ihdr = next(c for t, c in chunks if t == b"IHDR")
+    W, H, depth, ctype = struct.unpack(">IIBB", ihdr[:10])
+    bpp = {2: 3, 6: 4}.get(ctype)
+    if depth != 8 or not bpp or W < w or H < h:
+        dst.write_bytes(data)
+        return
+    raw = zlib.decompress(b"".join(c for t, c in chunks if t == b"IDAT"))
+    stride = W * bpp
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        f, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]
+            c = prev[x - bpp] if x >= bpp else 0
+            if f == 1: line[x] = (line[x] + a) & 255
+            elif f == 2: line[x] = (line[x] + b) & 255
+            elif f == 3: line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c; pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(b"\0" + bytes(line[:w * bpp]))
+        prev = line
+
+    def chunk(t, c):
+        return struct.pack(">I", len(c)) + t + c + struct.pack(">I", zlib.crc32(t + c) & 0xFFFFFFFF)
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, ctype, 0, 0, 0))
+    out += chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
+    dst.write_bytes(out)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Your year with Claude, wrapped.")
     ap.add_argument("--year", type=int, default=dt.date.today().year)
@@ -787,6 +877,8 @@ def main():
     ap.add_argument("--hide-projects", action="store_true", help="replace project names with Project A, B, …")
     ap.add_argument("--share", action="store_true", help="shorthand for --private --hide-projects")
     ap.add_argument("--json", action="store_true", help="also write the raw stats as JSON")
+    ap.add_argument("--png", nargs="?", const="", default=None, metavar="DIR",
+                    help="also export every slide as a 1080x1920 PNG (needs Chrome/Chromium/Edge)")
     ap.add_argument("--open", action="store_true", help="open the result in your browser")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     a = ap.parse_args()
@@ -818,6 +910,8 @@ def main():
     payload = json.dumps(stats, ensure_ascii=False).replace("</", "<\\/")
     out.write_text(html.replace("/*__WRAP_DATA__*/null", payload), encoding="utf-8")
     print(f"Wrote {out.resolve()}", file=sys.stderr)
+    if a.png is not None:
+        export_pngs(out, Path(a.png or f"ai-wrap-{a.year}-slides"), a.year)
     if a.open:
         webbrowser.open(out.resolve().as_uri())
 
