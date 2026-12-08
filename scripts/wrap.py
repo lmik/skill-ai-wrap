@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """AI Wrap — a year-in-review of your AI coding agent usage, presented as story slides.
 
-Reads the local transcripts of Claude Code (~/.claude/projects/**/*.jsonl) and Codex
-(~/.codex/sessions/**/rollout-*.jsonl), computes stats for one calendar year and writes
-a single self-contained HTML file.
+Reads the local transcripts of Claude Code (~/.claude/projects/**/*.jsonl), Codex
+(~/.codex/sessions/**/rollout-*.jsonl) and, experimentally, Antigravity CLI / agy
+(~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript*.jsonl), computes
+stats for one calendar year and writes a single self-contained HTML file.
 
 Usage:
     python3 scripts/wrap.py                       # current year -> ~/ai-wrap/ai-wrap-<year>.html
@@ -143,8 +144,10 @@ def new_out():
 
 def scan_file(args):
     """Return a compact list of events from one transcript file (runs in a worker)."""
-    path, year, kind = args
+    path, year, kind, *ctx = args
     try:
+        if kind == "agy":
+            return scan_agy(path, year, ctx[0] if ctx else {})
         return scan_codex(path, year) if kind == "codex" else scan_claude(path, year)
     except Exception as e:  # one corrupt file must not sink the whole wrap
         print(f"  skipped {path}: {e}", file=sys.stderr)
@@ -433,6 +436,249 @@ def scan_codex(path, year):
     return out
 
 
+# ---- Antigravity CLI (agy) — EXPERIMENTAL --------------------------------------------
+# Built from community descriptions of the on-disk format (no official docs), so every
+# field is read defensively and anything unrecognised is skipped rather than guessed.
+
+AGY_SHELL = {"run_command", "run_terminal_command", "execute_command"}
+AGY_EDIT = {"write_to_file", "replace_file_content", "multi_replace_file_content", "edit_file",
+            "str_replace_placeholder", "apply_patch", "create_file"}
+AGY_NAMES = {"view_file": "Read", "read_file": "Read", "grep_search": "Grep", "list_dir": "LS",
+             "find_by_name": "Glob", "search_web": "WebSearch", "read_url_content": "WebFetch"}
+AGY_REQ = re.compile(r"<USER_REQUEST>\n?([\s\S]*?)\n?</USER_REQUEST>")
+AGY_META = re.compile(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?</\1>")
+AGY_MODEL = re.compile(r"setting `Model Selection` from .*? to (.+?)\.(?=\s|<|$)")  # versions contain dots
+
+
+def agy_ts(v):
+    """created_at in unknown format (ISO string, epoch s/ms/µs, numeric string) -> UTC ISO 'Z'."""
+    if v is None or v == "":
+        return None
+    try:
+        if isinstance(v, (int, float)) or (isinstance(v, str) and re.fullmatch(r"\d+(\.\d+)?", v.strip())):
+            x = float(v)
+            x = x / 1e6 if x > 1e14 else x / 1e3 if x > 1e11 else x
+            t = dt.datetime.fromtimestamp(x, dt.timezone.utc)
+        elif isinstance(v, str):
+            s = re.sub(r"(\.\d{6})\d+", r"\1", v.strip()).replace("Z", "+00:00")
+            t = dt.datetime.fromisoformat(s)
+            if t.tzinfo is None:
+                t = t.astimezone()
+        else:
+            return None
+        return t.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    except Exception:
+        return None
+
+
+def agy_args(args):
+    """Tool args may be a JSON string, and values may themselves be JSON-encoded strings."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            return {}
+    if not isinstance(args, dict):
+        return {}
+    out = {}
+    for k, v in args.items():
+        if isinstance(v, str):
+            try:
+                dv = json.loads(v)
+                v = dv if isinstance(dv, (str, list, dict)) else v
+            except Exception:
+                pass
+        out[k] = v
+    return out
+
+
+def first_str(d, keys):
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+def agy_tool(name, args):
+    """Map an agy tool call to (display name, aggregation detail)."""
+    a = agy_args(args)
+    if name in AGY_SHELL:
+        return "Shell", {"progs": shell_progs(first_str(a, ("CommandLine", "commandLine", "Command", "command", "cmd")) or "")}
+    if name in AGY_EDIT:
+        if name == "apply_patch":
+            return "Patch", {"files": patch_files(first_str(a, ("patch", "input", "Patch")) or "")}
+        f = first_str(a, ("TargetFile", "AbsolutePath", "FilePath", "file_path", "Path", "path"))
+        add = count_lines(first_str(a, ("CodeContent", "ReplacementContent", "NewContent", "Content", "content",
+                                        "new_string", "CodeEdit")))
+        rm = count_lines(first_str(a, ("TargetContent", "old_string")))
+        for chunk in a.get("ReplacementChunks") or []:
+            if isinstance(chunk, dict):
+                add += count_lines(chunk.get("ReplacementContent"))
+                rm += count_lines(chunk.get("TargetContent"))
+        return "Edit", ({"file": f, "add": add, "rm": rm} if f else None)
+    if name in AGY_NAMES:
+        disp = AGY_NAMES[name]
+        f = first_str(a, ("AbsolutePath", "TargetFile", "file_path", "Path", "path"))
+        return disp, ({"file": f} if disp == "Read" and f else None)
+    return name, None
+
+
+def scan_agy(path, year, ctx):
+    """One agy conversation: <root>/brain/<uuid>/.system_generated/logs/transcript*.jsonl."""
+    ystr = str(year)
+    out = new_out()
+    sess = ctx.get("id") or Path(path).parents[2].name
+    is_sub = bool(ctx.get("sub"))
+    model = ctx.get("model") or "gemini"
+    cwd = ctx.get("workspace")
+    last_ts = ctx.get("ts")
+    if not last_ts:
+        try:
+            last_ts = dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        except OSError:
+            last_ts = None
+    seen = set()
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for i, line in enumerate(fh):
+            try:
+                st = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(st, dict):
+                continue
+            ts = agy_ts(st.get("created_at")) or last_ts
+            if not ts:
+                continue
+            last_ts = ts
+            if not ts.startswith(ystr[:3]):
+                continue
+            typ = st.get("type") or ""
+            idx = st.get("step_index", i)
+            content = st.get("content") if isinstance(st.get("content"), str) else ""
+            if typ in ("USER_INPUT", "USER_MESSAGE"):
+                m = AGY_MODEL.search(content)
+                if m:
+                    model = m.group(1).strip()
+                if is_sub:
+                    continue
+                reqs = AGY_REQ.findall(content)
+                text = "\n".join(reqs) if reqs else AGY_META.sub("", content)
+                text = text.strip()
+                key = (idx, text)
+                if key in seen:  # re-sent requests are logged again with the same step_index
+                    continue
+                seen.add(key)
+                imgs = len(st.get("media") or []) if isinstance(st.get("media"), list) else 0
+                out["events"].append((sess, ts))
+                uid = f"agy:{sess}:{idx}:{hash(text) & 0xffffffff}"
+                if text.startswith("/"):
+                    out["cmds"].append((uid, ts, text.split()[0]))
+                elif text or imgs:
+                    out["prompts"].append((uid, ts, sess, text[:4000], imgs, len(text)))
+            elif typ in ("PLANNER_RESPONSE", "ASSISTANT_STEP"):
+                if not is_sub:
+                    out["events"].append((sess, ts))
+                num = lambda k: st.get(k) if isinstance(st.get(k), (int, float)) else 0
+                out["asst"].append((f"agy:{sess}:{idx}", ts, model, num("input_tokens"), num("output_tokens"),
+                                    num("cache_read_tokens"), 0, sess, 0, is_sub))
+                for j, tc in enumerate(st.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    disp, det = agy_tool(tc.get("name") or "?", tc.get("args"))
+                    if not cwd:
+                        cwd = first_str(agy_args(tc.get("args")), ("Cwd", "cwd"))
+                    out["tools"].append((f"agy:{sess}:{idx}:{j}", disp, ts, det, sess))
+            elif typ == "CHECKPOINT" and content.lstrip().startswith("# Resuming from a compaction") and not is_sub:
+                out["compactions"].append(f"agy:{sess}:{idx}")
+    if is_sub:
+        out["tools"].append((f"agy-sub:{sess}", "Agent", last_ts or "", {"type": "subagent", "model": None}, sess))
+    else:
+        out["sessions"][sess] = {"project": project_name(cwd, "antigravity"), "entry": "cli", "agent": "Antigravity"}
+    return out
+
+
+def file_uri_path(u):
+    from urllib.parse import unquote, urlparse
+    if not isinstance(u, str):
+        return None
+    if u.startswith("file://"):
+        return unquote(urlparse(u).path)
+    return u if u.startswith("/") else None
+
+
+def agy_index(root: Path):
+    """Per-conversation context for agy: workspace, sub-agent flag, model, a fallback timestamp."""
+    idx = collections.defaultdict(dict)
+    hist = root / "history.jsonl"
+    if hist.is_file():
+        with open(hist, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                cid = d.get("conversationId")
+                if cid and d.get("workspace"):
+                    idx[cid]["workspace"] = d["workspace"]
+                if cid and d.get("timestamp"):
+                    idx[cid]["ts"] = agy_ts(d["timestamp"])
+    db = root / "conversation_summaries.db"
+    if db.is_file():
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)")}
+            want = [c for c in ("conversation_id", "workspace_uris", "parent_conversation_id", "nesting_depth") if c in cols]
+            if "conversation_id" in want:
+                for row in con.execute(f"SELECT {', '.join(want)} FROM conversation_summaries"):
+                    r = dict(zip(want, row))
+                    e = idx[r["conversation_id"]]
+                    try:
+                        uris = json.loads(r.get("workspace_uris") or "[]")
+                    except Exception:
+                        uris = []
+                    ws = next((p for p in map(file_uri_path, uris if isinstance(uris, list) else []) if p), None)
+                    if ws and not e.get("workspace"):
+                        e["workspace"] = ws
+                    if r.get("parent_conversation_id") or (r.get("nesting_depth") or 0) > 0:
+                        e["sub"] = True
+            con.close()
+        except Exception as ex:
+            print(f"  agy: could not read {db.name}: {ex}", file=sys.stderr)
+    meta = root / "cache" / "conversation_metadata.json"
+    if meta.is_file():
+        try:
+            for cid, m in (json.loads(meta.read_text()).get("conversations") or {}).items():
+                ws = next((p for p in map(file_uri_path, m.get("WorkspaceURIs") or []) if p), None)
+                if ws and not idx[cid].get("workspace"):
+                    idx[cid]["workspace"] = ws
+        except Exception:
+            pass
+    root_model = None
+    try:
+        root_model = json.loads((root / "settings.json").read_text()).get("model")
+    except Exception:
+        pass
+    jobs = []
+    brain = root / "brain"
+    if brain.is_dir():
+        for conv in brain.iterdir():
+            logs = conv / ".system_generated" / "logs"
+            cands = [f for f in (logs / "transcript_full.jsonl", logs / "transcript.jsonl") if f.is_file()]
+            if not cands:
+                continue
+            best = max(cands, key=lambda f: f.stat().st_size)  # neither file is reliably complete
+            e = dict(idx.get(conv.name, {}))
+            e["id"] = conv.name
+            try:
+                e["model"] = json.loads((conv / "settings.json").read_text()).get("model") or root_model
+            except Exception:
+                e["model"] = root_model
+            jobs.append((str(best), e))
+    return jobs
+
+
 def tool_detail(c):
     """Small, tool-specific payload for later aggregation."""
     name = c.get("name") or ""
@@ -474,6 +720,7 @@ def count_lines(s):
 # session has no recorded cost; calibrated against recorded costs when available.
 PRICES = {
     "opus": (5.0, 25.0), "sonnet": (3.0, 15.0), "haiku": (1.0, 5.0), "fable": (15.0, 75.0),
+    "flash": (0.3, 2.5), "gemini": (1.25, 10.0),  # before "mini": "gemini" contains "mini"
     "mini": (0.25, 2.0), "gpt": (1.25, 10.0), "codex": (1.25, 10.0), "o3": (2.0, 8.0), "o4": (1.1, 4.4),
 }
 LEGACY_OPUS = (15.0, 75.0)  # Opus 4.0 / 4.1
@@ -498,6 +745,8 @@ def pretty_model(m: str) -> str:
     if m.lower().startswith("gpt-"):  # gpt-5.6-sol -> GPT-5.6 Sol, gpt-5-codex -> GPT-5 Codex
         parts = m.split("-")
         return f"GPT-{parts[1]} " + " ".join(x.title() for x in parts[2:]) if len(parts) > 1 else m.upper()
+    if " " in m or "(" in m:  # already a display name, e.g. agy's "Gemini 3.5 Pro (High)"
+        return m
     if not m.startswith("claude"):
         return " ".join(x.title() if x.isalpha() else x for x in m.split("-"))
     m = re.sub(r"-\d{8}$", "", m.replace("claude-", ""))
@@ -522,6 +771,8 @@ def model_family(m: str) -> str:
             return k.title()
     if m.lower().startswith(("gpt", "o1", "o3", "o4", "codex")):
         return "GPT"
+    if "gemini" in m.lower():
+        return "Gemini"
     return "Other"
 
 
@@ -554,8 +805,11 @@ def load_history(path: Path, year: int, agent="Claude Code"):
                     t = dt.datetime.fromtimestamp(d["ts"])
                     text, sid, proj = d.get("text"), d.get("session_id"), None
                 else:
-                    t = dt.datetime.fromtimestamp(d["timestamp"] / 1000)
-                    text, sid, proj = d.get("display"), d.get("sessionId"), d.get("project")
+                    ms = float(d["timestamp"])
+                    t = dt.datetime.fromtimestamp(ms / 1000 if ms > 1e11 else ms)
+                    text = d.get("display")
+                    sid = d.get("sessionId") or d.get("conversationId")  # agy uses conversationId
+                    proj = d.get("project") or d.get("workspace")
             except Exception:
                 continue
             if t.year == year and isinstance(text, str):
@@ -610,7 +864,8 @@ def aggregate(results, year, private, hide_projects=False, history=()):
             if model not in model_first or t < model_first[model]:
                 model_first[model] = t
             month_tokens[t.month] += o
-            agent_out["Codex" if model_family(model) == "GPT" else "Claude Code"] += o
+            agent_out[sessions.get(sess, {}).get("agent")
+                      or {"GPT": "Codex", "Gemini": "Antigravity"}.get(model_family(model), "Claude Code")] += o
             think_ms += tms
             est_by_session[sess] += est_cost(model, i, o, cr, cc)
         for (tid, name, ts, det, sess) in r["tools"]:
@@ -1089,10 +1344,12 @@ def crop_png(src: Path, dst: Path, w: int, h: int):
 def main():
     ap = argparse.ArgumentParser(description="Your year with Claude Code and Codex, wrapped.")
     ap.add_argument("--year", type=int, default=dt.date.today().year)
-    ap.add_argument("--source", choices=("all", "claude", "codex"), default="all",
+    ap.add_argument("--source", choices=("all", "claude", "codex", "agy"), default="all",
                     help="which agent's history to wrap (default: every one found)")
     ap.add_argument("--claude-dir", default=os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
     ap.add_argument("--codex-dir", default=os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    ap.add_argument("--agy-dir", default=str(Path.home() / ".gemini" / "antigravity-cli"),
+                    help="Antigravity CLI data dir (experimental reader)")
     ap.add_argument("--name", default=None, help="name shown on the slides (default: git user.name)")
     ap.add_argument("--out", default=None, help="output HTML path (default: ~/ai-wrap/ai-wrap-<year>.html)")
     ap.add_argument("--private", action="store_true", help="hide prompt excerpts (for sharing)")
@@ -1118,8 +1375,14 @@ def main():
         print(f"Codex:       {len(found):,} sessions in {codex_dir}", file=sys.stderr)
         jobs += found
         history += load_history(codex_dir / "history.jsonl", a.year, "Codex")
+    agy_dir = Path(a.agy_dir).expanduser()
+    if a.source in ("all", "agy") and agy_dir.is_dir():
+        found = [(f, a.year, "agy", ctx) for f, ctx in agy_index(agy_dir)]
+        print(f"Antigravity: {len(found):,} conversations in {agy_dir} (experimental)", file=sys.stderr)
+        jobs += found
+        history += load_history(agy_dir / "history.jsonl", a.year, "Antigravity")
     if not jobs and not history:
-        sys.exit(f"No Claude Code ({claude_dir}) or Codex ({codex_dir}) history found.")
+        sys.exit(f"No Claude Code ({claude_dir}), Codex ({codex_dir}) or Antigravity ({agy_dir}) history found.")
     files = jobs
 
     results = []
