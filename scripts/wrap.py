@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""AI Wrap — a year-in-review of your Claude Code usage, presented as story slides.
+"""AI Wrap — a year-in-review of your AI coding agent usage, presented as story slides.
 
-Reads the local Claude Code transcripts (~/.claude/projects/**/*.jsonl), computes
-stats for one calendar year and writes a single self-contained HTML file.
+Reads the local transcripts of Claude Code (~/.claude/projects/**/*.jsonl) and Codex
+(~/.codex/sessions/**/rollout-*.jsonl), computes stats for one calendar year and writes
+a single self-contained HTML file.
 
 Usage:
     python3 scripts/wrap.py                       # current year -> ~/ai-wrap/ai-wrap-<year>.html
@@ -125,13 +126,8 @@ def prompt_text(content):
 # --------------------------------------------------------------------------- per-file scan
 
 
-def scan_file(args):
-    """Return a compact list of events from one transcript file (runs in a worker)."""
-    path, year = args
-    ystr = str(year)
-    is_sub = "/subagents/" in path
-    dirname = Path(path).parent.name if not is_sub else Path(path).parent.parent.parent.name
-    out = {
+def new_out():
+    return {
         "asst": [],       # (msgid, ts_iso, model, in, out, cache_read, cache_create, session, think_ms)
         "tools": [],      # (tool_id, name, ts_iso, detail)
         "prompts": [],    # (uuid, ts_iso, session, text, images, entry)
@@ -143,6 +139,23 @@ def scan_file(args):
         "sessions": {},   # session -> {project, sub, entry, first, last}
         "events": [],     # (session, ts_iso)  any timestamped activity, for active time
     }
+
+
+def scan_file(args):
+    """Return a compact list of events from one transcript file (runs in a worker)."""
+    path, year, kind = args
+    try:
+        return scan_codex(path, year) if kind == "codex" else scan_claude(path, year)
+    except Exception as e:  # one corrupt file must not sink the whole wrap
+        print(f"  skipped {path}: {e}", file=sys.stderr)
+        return new_out()
+
+
+def scan_claude(path, year):
+    ystr = str(year)
+    is_sub = "/subagents/" in path
+    dirname = Path(path).parent.name if not is_sub else Path(path).parent.parent.parent.name
+    out = new_out()
     cwd = None
     try:
         fh = open(path, encoding="utf-8", errors="replace")
@@ -177,7 +190,7 @@ def scan_file(args):
             if d.get("cwd") and not cwd:
                 cwd = d["cwd"]
             if not is_sub:  # subagent files share the parent's sessionId
-                s = out["sessions"].setdefault(sess, {"cwd": None, "entry": None})
+                s = out["sessions"].setdefault(sess, {"cwd": None, "entry": None, "agent": "Claude Code"})
                 if d.get("cwd") and not s["cwd"]:
                     s["cwd"] = d["cwd"]
                 if d.get("entrypoint") and not s["entry"]:
@@ -240,6 +253,186 @@ def scan_file(args):
     return out
 
 
+CODEX_FIRST_PARTY = re.compile(r"^(codex|Codex)")
+CODEX_SHELL = {"exec_command", "shell", "local_shell", "shell_command", "container.exec"}
+JS_CMD = re.compile(r'\bcmd\s*:\s*"((?:[^"\\]|\\.)*)"')
+JS_TOOL = re.compile(r"\btools\.(\w+)\(")
+CODEX_SKIP = ("<environment_context>", "<user_instructions>", "<permissions instructions>", "# AGENTS.md",
+              "<turn_aborted>", "<subagent_notification>", "<user_shell_command>")
+
+
+def codex_tool_name(name):
+    if name in CODEX_SHELL:
+        return "Shell"
+    if name == "apply_patch":
+        return "Patch"
+    return name
+
+
+def shell_progs(cmd):
+    progs = []
+    for seg in BASH_SPLIT.split((cmd or "")[:2000]):
+        words = seg.strip().split()
+        while words and ("=" in words[0] or words[0] in ("sudo", "time", "env", "nohup", "exec", "(", "{")):
+            words = words[1:]
+        if words:
+            w = os.path.basename(words[0].strip("()'\"`"))
+            if w and re.fullmatch(r"[\w.+-]{1,30}", w):
+                progs.append(w)
+    return progs[:6]
+
+
+def patch_files(text):
+    """Parse an apply_patch envelope into [(file, added, removed)]."""
+    if "\\n" in text and text.count("\n") < 3:  # patch embedded in a JS string literal
+        text = text.replace("\\n", "\n").replace('\\"', '"')
+    files, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"\*\*\* (Add|Update|Delete) File: (.+)", line)
+        if m:
+            cur = [m.group(2).strip(), 0, 0]
+            files.append(cur)
+        elif cur and line.startswith("+") and not line.startswith("+++"):
+            cur[1] += 1
+        elif cur and line.startswith("-") and not line.startswith("---"):
+            cur[2] += 1
+    return [tuple(f) for f in files]
+
+
+def scan_codex(path, year):
+    """Codex CLI rollout files: one session per file, typed records under `payload`."""
+    ystr = str(year)
+    out = new_out()
+    sess = Path(path).stem
+    model = "?"
+    meta = {"cwd": None, "entry": None, "agent": "Codex"}
+    is_sub = harness = False
+    saw_user_items = False
+    fallback_prompts = []
+    usage_records = 0
+    token_counts = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            t, p, ts = d.get("type"), d.get("payload"), d.get("timestamp") or ""
+            if not isinstance(p, dict):
+                continue
+            if t == "session_meta":
+                sess = p.get("id") or sess
+                meta["cwd"] = p.get("cwd")
+                orig, src = p.get("originator") or "", p.get("source")
+                if isinstance(src, dict) and "subagent" in src:
+                    is_sub = True
+                    sub = src["subagent"]
+                    kind = sub.get("other") if isinstance(sub, dict) and sub.get("other") else "subagent"
+                    out["tools"].append((f"sub:{sess}", "Agent", ts, {"type": str(kind), "model": None}, sess))
+                elif orig and not CODEX_FIRST_PARTY.match(orig):
+                    harness = True  # driven by another app (e.g. a chat assistant), not typed by you
+                    meta["entry"] = f"harness:{orig}"
+                elif src == "exec":
+                    meta["entry"] = "sdk-codex-exec"
+                else:
+                    meta["entry"] = "cli"
+                continue
+            if not ts.startswith(ystr[:3]):
+                continue
+            if t == "turn_context":
+                model = p.get("model") or model
+                meta["cwd"] = meta["cwd"] or p.get("cwd")
+                continue
+            if harness:
+                continue
+            pt = p.get("type")
+            if t == "token_usage_record" or (t == "event_msg" and pt == "token_count"):
+                if t == "token_usage_record":
+                    u = p.get("usage") or {}
+                    usage_records += 1
+                    rid = p.get("response_id") or f"{sess}:{ts}"
+                else:
+                    u = ((p.get("info") or {}).get("last_token_usage")) or {}
+                    rid = f"{sess}:tc:{ts}"
+                inp, cached = u.get("input_tokens") or 0, u.get("cached_input_tokens") or 0
+                rec = (rid, ts, model, max(inp - cached, 0), u.get("output_tokens") or 0, cached,
+                       u.get("cache_write_input_tokens") or 0, sess, 0, is_sub)
+                (out["asst"] if t == "token_usage_record" else token_counts).append(rec)
+                if not is_sub:
+                    out["events"].append((sess, ts))
+                continue
+            if t == "response_item" and pt in ("function_call", "custom_tool_call"):
+                name = p.get("name") or "?"
+                cid = p.get("call_id") or p.get("id") or f"{sess}:{ts}"
+                raw = p.get("input") if pt == "custom_tool_call" else p.get("arguments")
+                raw = raw if isinstance(raw, str) else json.dumps(raw or "")
+                calls = []
+                if name == "exec" and pt == "custom_tool_call":  # JS orchestration cell: count nested tools
+                    nested = JS_TOOL.findall(raw) or ["exec"]
+                    cmds = [bytes(c, "utf-8").decode("unicode_escape", "ignore") for c in JS_CMD.findall(raw)]
+                    for i, n in enumerate(nested):
+                        det = None
+                        if n in CODEX_SHELL:
+                            det = {"progs": shell_progs(cmds.pop(0) if cmds else "")}
+                        elif n == "apply_patch":
+                            det = {"files": patch_files(raw)}
+                        calls.append((f"{cid}:{i}", codex_tool_name(n), det))
+                else:
+                    det = None
+                    if name in CODEX_SHELL:
+                        try:
+                            a = json.loads(raw)
+                            cmd = a.get("cmd") or a.get("command")
+                            cmd = cmd[-1] if isinstance(cmd, list) and cmd else cmd
+                        except Exception:
+                            cmd = ""
+                        det = {"progs": shell_progs(cmd if isinstance(cmd, str) else "")}
+                    elif name == "apply_patch":
+                        det = {"files": patch_files(raw)}
+                    calls.append((cid, codex_tool_name(name), det))
+                for tid, n, det in calls:
+                    out["tools"].append((tid, n, ts, det, sess))
+                continue
+            if is_sub:
+                continue
+            if t == "compacted":
+                out["compactions"].append(f"{sess}:{ts}")
+                continue
+            if t == "event_msg" and pt == "turn_aborted" and p.get("reason") == "interrupted":
+                out["interrupts"].append(f"{sess}:{p.get('turn_id') or ts}")
+                continue
+            texts = None
+            if t == "event_msg" and pt == "item_completed" and (p.get("item") or {}).get("type") == "UserMessage":
+                item = p["item"]
+                saw_user_items = True
+                texts = (item.get("id") or f"{sess}:{ts}", item.get("content") or [])
+            elif t == "event_msg" and pt == "user_message" and isinstance(p.get("message"), str):
+                fallback_prompts.append((f"{sess}:{ts}", ts, p["message"], len(p.get("images") or [])))
+                continue
+            if texts:
+                uid, content = texts
+                text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+                imgs = sum(1 for c in content if isinstance(c, dict) and "image" in (c.get("type") or ""))
+                out["events"].append((sess, ts))
+                stripped = text.strip()
+                if stripped.startswith("/"):
+                    out["cmds"].append((uid, ts, stripped.split()[0]))
+                elif (stripped or imgs) and not stripped.startswith(CODEX_SKIP):
+                    out["prompts"].append((uid, ts, sess, text[:4000], imgs, len(text)))
+    if not usage_records:
+        out["asst"].extend(token_counts)
+    if not saw_user_items and not is_sub and not harness:  # older Codex versions
+        for uid, ts, text, imgs in fallback_prompts:
+            stripped = text.strip()
+            if stripped and not stripped.startswith(CODEX_SKIP):
+                out["events"].append((sess, ts))
+                out["prompts"].append((uid, ts, sess, text[:4000], imgs, len(text)))
+    if not is_sub:
+        meta["project"] = project_name(meta.pop("cwd"), "codex")
+        out["sessions"][sess] = meta
+    return out
+
+
 def tool_detail(c):
     """Small, tool-specific payload for later aggregation."""
     name = c.get("name") or ""
@@ -259,17 +452,7 @@ def tool_detail(c):
             added = count_lines(inp.get("content"))
         return {"file": inp.get("file_path") or inp.get("notebook_path"), "add": added, "rm": removed}
     if name == "Bash":
-        cmd = inp.get("command") or ""
-        progs = []
-        for seg in BASH_SPLIT.split(cmd[:2000]):
-            words = seg.strip().split()
-            while words and ("=" in words[0] or words[0] in ("sudo", "time", "env", "nohup", "exec", "(", "{")):
-                words = words[1:]
-            if words:
-                w = os.path.basename(words[0].strip("()'\"`"))
-                if w and re.fullmatch(r"[\w.+-]{1,30}", w):
-                    progs.append(w)
-        return {"progs": progs[:6]}
+        return {"progs": shell_progs(inp.get("command") or "")}
     if name in ("Agent", "Task"):
         return {"type": inp.get("subagent_type") or "general-purpose", "model": inp.get("model")}
     if name == "Skill":
@@ -291,6 +474,7 @@ def count_lines(s):
 # session has no recorded cost; calibrated against recorded costs when available.
 PRICES = {
     "opus": (5.0, 25.0), "sonnet": (3.0, 15.0), "haiku": (1.0, 5.0), "fable": (15.0, 75.0),
+    "mini": (0.25, 2.0), "gpt": (1.25, 10.0), "codex": (1.25, 10.0), "o3": (2.0, 8.0), "o4": (1.1, 4.4),
 }
 LEGACY_OPUS = (15.0, 75.0)  # Opus 4.0 / 4.1
 
@@ -311,6 +495,11 @@ def est_cost(model, i, o, cr, cc):
 
 
 def pretty_model(m: str) -> str:
+    if m.lower().startswith("gpt-"):  # gpt-5.6-sol -> GPT-5.6 Sol, gpt-5-codex -> GPT-5 Codex
+        parts = m.split("-")
+        return f"GPT-{parts[1]} " + " ".join(x.title() for x in parts[2:]) if len(parts) > 1 else m.upper()
+    if not m.startswith("claude"):
+        return " ".join(x.title() if x.isalpha() else x for x in m.split("-"))
     m = re.sub(r"-\d{8}$", "", m.replace("claude-", ""))
     parts = m.split("-")
     fam = None
@@ -331,6 +520,8 @@ def model_family(m: str) -> str:
     for k in ("opus", "sonnet", "haiku", "fable"):
         if k in m.lower():
             return k.title()
+    if m.lower().startswith(("gpt", "o1", "o3", "o4", "codex")):
+        return "GPT"
     return "Other"
 
 
@@ -347,8 +538,11 @@ def streak(days: set[dt.date]):
     return best, start, best_end
 
 
-def load_history(path: Path, year: int):
-    """history.jsonl keeps every prompt typed locally, even after transcripts are cleaned up."""
+def load_history(path: Path, year: int, agent="Claude Code"):
+    """history.jsonl keeps every prompt typed locally, even after transcripts are cleaned up.
+
+    Claude Code: {display, timestamp(ms), project, sessionId}; Codex: {text, ts(s), session_id}.
+    """
     out = []
     if not path.is_file():
         return out
@@ -356,11 +550,16 @@ def load_history(path: Path, year: int):
         for line in fh:
             try:
                 d = json.loads(line)
-                t = dt.datetime.fromtimestamp(d["timestamp"] / 1000)
+                if "ts" in d:
+                    t = dt.datetime.fromtimestamp(d["ts"])
+                    text, sid, proj = d.get("text"), d.get("session_id"), None
+                else:
+                    t = dt.datetime.fromtimestamp(d["timestamp"] / 1000)
+                    text, sid, proj = d.get("display"), d.get("sessionId"), d.get("project")
             except Exception:
                 continue
-            if t.year == year and isinstance(d.get("display"), str):
-                out.append((t, d.get("sessionId"), d.get("project"), d["display"]))
+            if t.year == year and isinstance(text, str):
+                out.append((t, sid, proj, text, agent))
     return out
 
 
@@ -389,6 +588,7 @@ def aggregate(results, year, private, hide_projects=False, history=()):
     cost_states = {}
     est_by_session = collections.defaultdict(float)
     sess_events = collections.defaultdict(list)
+    agent_out = collections.Counter()
 
     for r in results:
         for sid, s in r["sessions"].items():
@@ -410,6 +610,7 @@ def aggregate(results, year, private, hide_projects=False, history=()):
             if model not in model_first or t < model_first[model]:
                 model_first[model] = t
             month_tokens[t.month] += o
+            agent_out["Codex" if model_family(model) == "GPT" else "Claude Code"] += o
             think_ms += tms
             est_by_session[sess] += est_cost(model, i, o, cr, cc)
         for (tid, name, ts, det, sess) in r["tools"]:
@@ -432,16 +633,18 @@ def aggregate(results, year, private, hide_projects=False, history=()):
                 skills[det["skill"]] += 1
             elif name == "Read" and det.get("file"):
                 files_read.add(det["file"])
-            elif det.get("file"):
-                f = det["file"]
-                files_touched.add(f)
-                file_edits[f] += 1
-                lines_add += det["add"]
-                lines_rm += det["rm"]
-                base = os.path.basename(f).lower()
-                ext = "dockerfile" if base.startswith("dockerfile") else base.rsplit(".", 1)[-1] if "." in base else ""
-                if ext in LANG_BY_EXT:
-                    langs[LANG_BY_EXT[ext]] += 1
+            elif det.get("progs") is not None:
+                bash_progs.update(det["progs"])
+            elif det.get("file") or det.get("files"):
+                for f, add, rm in det.get("files") or [(det["file"], det["add"], det["rm"])]:
+                    files_touched.add(f)
+                    file_edits[f] += 1
+                    lines_add += add
+                    lines_rm += rm
+                    base = os.path.basename(f).lower()
+                    ext = "dockerfile" if base.startswith("dockerfile") else base.rsplit(".", 1)[-1] if "." in base else ""
+                    if ext in LANG_BY_EXT:
+                        langs[LANG_BY_EXT[ext]] += 1
         for (uid, ts, cmd) in r["cmds"]:
             if uid in seen_prompt:
                 continue
@@ -467,7 +670,7 @@ def aggregate(results, year, private, hide_projects=False, history=()):
     known_sessions = set(sessions)
     prompt_secs = {int(p[0].timestamp()) for p in prompts}
     from_history = 0
-    for t, sid, proj, text in history:
+    for t, sid, proj, text, agent in history:
         if sid and sid in known_sessions:
             continue
         sec = int(t.timestamp())
@@ -475,7 +678,8 @@ def aggregate(results, year, private, hide_projects=False, history=()):
             continue
         sid = sid or f"hist:{proj}:{t.date()}"
         if sid not in sessions:
-            sessions[sid] = {"project": project_name(proj, proj or "unknown"), "entry": "cli"}
+            sessions[sid] = {"project": project_name(proj, proj or agent.split()[0].lower()), "entry": "cli",
+                             "agent": agent}
         sess_events[sid].append(t.isoformat())
         stripped = text.strip()
         if not stripped:
@@ -497,7 +701,11 @@ def aggregate(results, year, private, hide_projects=False, history=()):
     robot_texts = {txt for txt, n in solo_texts.items() if n >= 25}
     robot_sessions = {sid for sid, ps in by_session.items()
                       if len(ps) == 1 and ps[0][2].strip().lower()[:200] in robot_texts}
-    sdk_sessions = {sid for sid, s in sessions.items() if (s.get("entry") or "").startswith("sdk")}
+    sdk_sessions = {sid for sid, s in sessions.items() if (s.get("entry") or "").startswith(("sdk", "harness:"))}
+    by_origin = collections.Counter()
+    for sid in sdk_sessions:
+        e = sessions[sid]["entry"]
+        by_origin[e.split(":", 1)[1] if e.startswith("harness:") else "codex exec" if "codex" in e else "headless"] += 1
     robot_count = collections.Counter()
     for sid in robot_sessions:
         robot_count[by_session[sid][0][2].strip()[:60]] += 1
@@ -531,6 +739,15 @@ def aggregate(results, year, private, hide_projects=False, history=()):
 
     prompts_per_session = collections.Counter(p[1] for p in human)
     real_sessions = {sid for sid in sess_info if prompts_per_session[sid] > 0}
+
+    # ---- which agents you used (only human-driven sessions count)
+    agent_of = {sid: s.get("agent", "Claude Code") for sid, s in sessions.items()}
+    lineup_p = collections.Counter(agent_of.get(p[1], "Claude Code") for p in human)
+    lineup_s = collections.Counter(agent_of.get(sid, "Claude Code") for sid in real_sessions)
+    lineup = [{"name": a, "prompts": n, "sessions": lineup_s[a],
+               "output_tokens": agent_out.get(a, 0), "hours": round(sum(
+                   sess_info[s]["active"] for s in real_sessions if agent_of.get(s) == a) / 3600)}
+              for a, n in lineup_p.most_common()]
 
     # ---- time patterns
     hours = [0] * 24
@@ -755,7 +972,9 @@ def aggregate(results, year, private, hide_projects=False, history=()):
         "skills": [{"name": n, "count": c} for n, c in skills.most_common(5)],
         "slash": [{"name": n, "count": c} for n, c in slash.most_common(6)],
         "compactions": len(compactions),
+        "lineup": lineup,
         "robots": {"sessions": len(robot_sessions), "sdk_sessions": len(sdk_sessions),
+                   "by_origin": [{"name": n, "count": c} for n, c in by_origin.most_common(3)],
                    "top": [{"text": t if not private or len(t) <= 20 else "…", "count": c}
                            for t, c in robot_count.most_common(2)]},
         "archetype": archetype,
@@ -868,9 +1087,12 @@ def crop_png(src: Path, dst: Path, w: int, h: int):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Your year with Claude, wrapped.")
+    ap = argparse.ArgumentParser(description="Your year with Claude Code and Codex, wrapped.")
     ap.add_argument("--year", type=int, default=dt.date.today().year)
+    ap.add_argument("--source", choices=("all", "claude", "codex"), default="all",
+                    help="which agent's history to wrap (default: every one found)")
     ap.add_argument("--claude-dir", default=os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
+    ap.add_argument("--codex-dir", default=os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     ap.add_argument("--name", default=None, help="name shown on the slides (default: git user.name)")
     ap.add_argument("--out", default=None, help="output HTML path (default: ~/ai-wrap/ai-wrap-<year>.html)")
     ap.add_argument("--private", action="store_true", help="hide prompt excerpts (for sharing)")
@@ -883,20 +1105,30 @@ def main():
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     a = ap.parse_args()
 
-    root = Path(a.claude_dir).expanduser() / "projects"
-    if not root.is_dir():
-        sys.exit(f"No Claude Code transcripts found at {root}")
-    files = [str(p) for p in root.rglob("*.jsonl")]
-    print(f"Scanning {len(files):,} transcripts in {root} …", file=sys.stderr)
+    claude_dir, codex_dir = Path(a.claude_dir).expanduser(), Path(a.codex_dir).expanduser()
+    jobs, history = [], []
+    if a.source in ("all", "claude") and (claude_dir / "projects").is_dir():
+        found = [(str(p), a.year, "claude") for p in (claude_dir / "projects").rglob("*.jsonl")]
+        print(f"Claude Code: {len(found):,} transcripts in {claude_dir / 'projects'}", file=sys.stderr)
+        jobs += found
+        history += load_history(claude_dir / "history.jsonl", a.year, "Claude Code")
+    if a.source in ("all", "codex") and codex_dir.is_dir():
+        found = [(str(p), a.year, "codex") for sub in ("sessions", "archived_sessions") if (codex_dir / sub).is_dir()
+                 for p in (codex_dir / sub).rglob("*.jsonl")]
+        print(f"Codex:       {len(found):,} sessions in {codex_dir}", file=sys.stderr)
+        jobs += found
+        history += load_history(codex_dir / "history.jsonl", a.year, "Codex")
+    if not jobs and not history:
+        sys.exit(f"No Claude Code ({claude_dir}) or Codex ({codex_dir}) history found.")
+    files = jobs
 
     results = []
     with ProcessPoolExecutor(max_workers=a.workers) as ex:
-        for i, r in enumerate(ex.map(scan_file, [(f, a.year) for f in files], chunksize=32)):
+        for i, r in enumerate(ex.map(scan_file, jobs, chunksize=32)):
             results.append(r)
             if i % 1000 == 0:
                 print(f"  {i:,}/{len(files):,}", file=sys.stderr)
 
-    history = load_history(Path(a.claude_dir).expanduser() / "history.jsonl", a.year)
     stats = aggregate(results, a.year, a.private or a.share, a.hide_projects or a.share, history)
     stats["name"] = a.name or default_name()
     stats["private"] = a.private or a.share
