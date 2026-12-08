@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AI Wrap</title>
+<style>
+:root {
+  --font: "SF Pro Display", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  --ease: cubic-bezier(.2, .9, .25, 1);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; background: #0b0b0f; color: #fff; font-family: var(--font); overflow: hidden; }
+body { display: grid; place-items: center; -webkit-font-smoothing: antialiased; user-select: none; }
+
+/* stage: a 9:16 story card, full-bleed on phones */
+.stage {
+  position: relative; width: min(100vw, calc(100vh * 9 / 16)); height: min(100vh, calc(100vw * 16 / 9));
+  max-height: 100dvh; overflow: hidden; border-radius: 22px; box-shadow: 0 40px 120px rgba(0,0,0,.6);
+  container-type: inline-size;
+}
+@media (max-width: 600px) { .stage { width: 100vw; height: 100dvh; border-radius: 0; } }
+
+.progress { position: absolute; z-index: 20; top: 14px; left: 14px; right: 14px; display: flex; gap: 4px; }
+.progress i { flex: 1; height: 3px; border-radius: 3px; background: rgba(255,255,255,.28); overflow: hidden; }
+.progress i b { display: block; height: 100%; width: 0; background: #fff; }
+.progress i.done b { width: 100%; }
+.progress i.now b { width: 100%; transition: width .4s var(--ease); }
+.stage.playing .progress i.now b { width: 0; animation: fill var(--dur, 9s) linear forwards; }
+.stage.playing.paused .progress i.now b { animation-play-state: paused; }
+@keyframes fill { to { width: 100%; } }
+
+.brand { position: absolute; z-index: 20; top: 28px; left: 18px; right: 18px; display: flex; justify-content: space-between;
+  font: 700 3.2cqw/1 var(--font); letter-spacing: .08em; text-transform: uppercase; opacity: .85; }
+.brand button { all: unset; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+.brand button:hover { background: rgba(255,255,255,.15); }
+
+.slide {
+  position: absolute; inset: 0; padding: 22cqw 8cqw 10cqw; display: flex; flex-direction: column; justify-content: center;
+  background: var(--bg); color: var(--fg); opacity: 0; pointer-events: none; transition: opacity .45s ease;
+  overflow: hidden;
+}
+.slide.active { opacity: 1; pointer-events: auto; }
+.slide::after { /* film grain */
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .14; mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+.deco { position: absolute; inset: 0; pointer-events: none; z-index: 0; }
+.slide > *:not(.deco) { position: relative; z-index: 1; }
+
+/* typography */
+.kicker { font: 700 4cqw/1.2 var(--font); letter-spacing: .02em; opacity: .85; margin-bottom: 3cqw; }
+.h1 { font: 900 13cqw/.92 var(--font); letter-spacing: -.045em; }
+.h2 { font: 850 9cqw/.98 var(--font); letter-spacing: -.035em; }
+.h3 { font: 800 6.2cqw/1.05 var(--font); letter-spacing: -.02em; }
+.mega { font: 900 24cqw/.85 var(--font); letter-spacing: -.06em; font-variant-numeric: tabular-nums; }
+.big { font: 900 16cqw/.9 var(--font); letter-spacing: -.05em; font-variant-numeric: tabular-nums; }
+.body { font: 600 4.6cqw/1.35 var(--font); opacity: .92; }
+.small { font: 600 3.4cqw/1.4 var(--font); opacity: .75; }
+.accent { color: var(--ac); }
+.mt1 { margin-top: 2cqw; } .mt2 { margin-top: 5cqw; } .mt3 { margin-top: 9cqw; }
+.quote { font: 700 5.2cqw/1.3 var(--font); padding: 5cqw; border-radius: 4cqw; background: rgba(255,255,255,.12);
+  border: 1px solid rgba(255,255,255,.2); backdrop-filter: blur(8px); }
+.quote.dark { background: rgba(0,0,0,.12); border-color: rgba(0,0,0,.15); }
+.pill { display: inline-block; padding: 1.6cqw 3.6cqw; border-radius: 99px; background: var(--fg); color: var(--bg2, #000);
+  font: 800 3.6cqw/1 var(--font); }
+.mono { font-family: var(--mono); letter-spacing: -.02em; }
+
+/* entrance animations */
+.in { opacity: 0; transform: translateY(6cqw); }
+.active .in { animation: rise .8s var(--ease) both; animation-delay: var(--d, 0s); }
+.active .pop { animation: pop .9s var(--ease) both; animation-delay: var(--d, 0s); }
+.active .slam { animation: slam .7s cubic-bezier(.3,1.6,.5,1) both; animation-delay: var(--d, 0s); }
+@keyframes rise { from { opacity: 0; transform: translateY(6cqw); } to { opacity: 1; transform: none; } }
+@keyframes pop { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: none; } }
+@keyframes slam { from { opacity: 0; transform: scale(2.2) rotate(-6deg); } to { opacity: 1; transform: none; } }
+
+/* ranked lists */
+.rank { list-style: none; display: grid; gap: 3.2cqw; }
+.rank li { display: grid; grid-template-columns: 9cqw 1fr auto; align-items: center; gap: 3cqw; }
+.rank .n { font: 900 7cqw/1 var(--font); opacity: .55; }
+.rank .t { font: 800 5.2cqw/1.1 var(--font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rank .v { font: 700 3.6cqw/1 var(--font); opacity: .75; font-variant-numeric: tabular-nums; }
+.rank li:first-child .n { opacity: 1; color: var(--ac); }
+.rank li:first-child .t { font-size: 7cqw; }
+
+/* bars */
+.hbars { display: grid; gap: 2.4cqw; }
+.hbar { display: grid; grid-template-columns: 24cqw 1fr; align-items: center; gap: 3cqw; font: 700 3.6cqw/1 var(--font); }
+.hbar .track { height: 6cqw; border-radius: 2cqw; background: rgba(255,255,255,.12); overflow: hidden; }
+.hbar .fill { height: 100%; width: 0; border-radius: 2cqw; background: var(--ac); display: flex; align-items: center;
+  justify-content: flex-end; padding-right: 2cqw; color: var(--bg2, #000); font-size: 3cqw; white-space: nowrap;
+  transition: width 1.2s var(--ease); transition-delay: var(--d, .3s); }
+.active .hbar .fill { width: var(--w); }
+.light .hbar .track { background: rgba(0,0,0,.1); }
+
+.vbars { display: flex; align-items: flex-end; gap: 1cqw; height: 42cqw; }
+.vbars .col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1.4cqw; height: 100%; justify-content: flex-end; }
+.vbars .bar { width: 100%; height: 0; border-radius: 1.2cqw 1.2cqw .4cqw .4cqw; background: currentColor; opacity: .35;
+  transition: height 1.1s var(--ease); transition-delay: calc(var(--i) * 30ms + .25s); }
+.vbars .bar.hi { opacity: 1; background: var(--ac); }
+.active .vbars .bar { height: var(--h); }
+.vbars .lbl { font: 700 2.6cqw/1 var(--font); opacity: .7; height: 3cqw; }
+
+/* year heatmap */
+.heat { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, auto); grid-auto-columns: minmax(0, 1fr); gap: .55cqw; }
+.heat i { aspect-ratio: 1; border-radius: .4cqw; background: rgba(255,255,255,.1); opacity: 0; }
+.active .heat i { animation: pop .5s var(--ease) both; animation-delay: calc(var(--i) * 3ms + .3s); }
+.heat i.l1 { background: color-mix(in srgb, var(--ac) 35%, transparent); }
+.heat i.l2 { background: color-mix(in srgb, var(--ac) 60%, transparent); }
+.heat i.l3 { background: color-mix(in srgb, var(--ac) 82%, transparent); }
+.heat i.l4 { background: var(--ac); box-shadow: 0 0 2cqw var(--ac); }
+.heat i.pad { visibility: hidden; }
+
+/* tiles */
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 3cqw; }
+.tile { padding: 4.4cqw; border-radius: 4cqw; background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.14); }
+.light .tile { background: rgba(0,0,0,.07); border-color: rgba(0,0,0,.08); }
+.tile b { display: block; font: 900 10cqw/1 var(--font); letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+.tile > span { display: block; margin-top: 1.6cqw; font: 700 3.3cqw/1.25 var(--font); opacity: .8; }
+.tile.wide { grid-column: span 2; }
+
+/* word cloud */
+.cloud { display: flex; flex-wrap: wrap; gap: 1.2cqw 3cqw; align-items: baseline; justify-content: center; }
+.cloud span { font-weight: 900; letter-spacing: -.03em; line-height: 1; }
+
+/* model timeline */
+.timeline { position: relative; display: grid; gap: 2.2cqw; padding-left: 7cqw; }
+.timeline::before { content: ""; position: absolute; left: 1.6cqw; top: 1cqw; bottom: 1cqw; width: .6cqw; border-radius: 1cqw;
+  background: linear-gradient(var(--ac), transparent); }
+.timeline div { position: relative; display: flex; justify-content: space-between; align-items: baseline; font: 800 4.6cqw/1.1 var(--font); }
+.timeline div::before { content: ""; position: absolute; left: -6.6cqw; top: .9cqw; width: 3cqw; height: 3cqw; border-radius: 50%;
+  background: var(--fg); box-shadow: 0 0 0 1cqw var(--bg); }
+.timeline div:last-child::before { background: var(--ac); }
+.timeline small { font: 700 3.2cqw/1 var(--font); opacity: .65; }
+
+/* clock */
+.clock { position: relative; width: 70cqw; height: 70cqw; margin: 0 auto; }
+.clock svg { width: 100%; height: 100%; overflow: visible; }
+.clock .wedge { transform-origin: 50% 50%; transform: scale(0); transition: transform 1s var(--ease); transition-delay: calc(var(--i) * 35ms + .2s); }
+.active .clock .wedge { transform: scale(1); }
+.clock .center { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; }
+
+/* summary card */
+.summary { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5cqw 4cqw; }
+.summary h6 { font: 700 3cqw/1 var(--font); opacity: .7; margin-bottom: 1.6cqw; text-transform: uppercase; letter-spacing: .06em; }
+.summary ol { list-style: none; font: 800 4.2cqw/1.3 var(--font); }
+.summary ol li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.summary ol li::before { content: counter(list-item) "  "; opacity: .55; }
+.summary .stat { font: 900 8cqw/1 var(--font); letter-spacing: -.04em; }
+
+.nav { position: absolute; inset: 0; z-index: 10; display: grid; grid-template-columns: 30% 70%; }
+.nav div { cursor: pointer; }
+.hint { position: absolute; z-index: 20; bottom: 4cqw; left: 0; right: 0; text-align: center; font: 700 3cqw/1 var(--font); opacity: .6;
+  animation: blink 2.4s ease-in-out infinite; pointer-events: none; }
+@keyframes blink { 50% { opacity: .2; } }
+.replay { border: 0; font-family: inherit; }
+
+/* decorative motion */
+.float { animation: float 14s ease-in-out infinite alternate; }
+.spin { animation: spin 40s linear infinite; }
+@keyframes float { from { transform: translate(0, 0) scale(1); } to { transform: translate(-6%, 5%) scale(1.12); } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01s !important; animation-delay: 0s !important; transition-duration: .01s !important; }
+}
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <div class="progress" id="progress"></div>
+  <div class="brand"><span id="brandL"></span><button id="play" title="Autoplay (P)">▶︎ auto</button></div>
+  <div id="slides"></div>
+  <div class="nav"><div id="prev"></div><div id="next"></div></div>
+  <div class="hint" id="hint">tap or press → to continue</div>
+</div>
+<script>
+const D = /*__WRAP_DATA__*/null;
+
+/* ---------------------------------------------------------------- utils */
+const nf = new Intl.NumberFormat("en-US");
+const fmt = n => nf.format(Math.round(n));
+const compact = n => {
+  const a = Math.abs(n);
+  if (a >= 1e9) return (n / 1e9).toFixed(a >= 1e10 ? 0 : 1).replace(/\.0$/, "") + "B";
+  if (a >= 1e6) return (n / 1e6).toFixed(a >= 1e7 ? 0 : 1).replace(/\.0$/, "") + "M";
+  if (a >= 1e4) return (n / 1e3).toFixed(0) + "K";
+  return fmt(n);
+};
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pct = (a, b) => b ? Math.round(100 * a / b) : 0;
+const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const MONTHS_LONG = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+const WD = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+const WD_LONG = ["Mondays","Tuesdays","Wednesdays","Thursdays","Fridays","Saturdays","Sundays"];
+// animated counter: <span data-count="123" data-fmt="compact">
+const count = (n, f = "fmt", extra = "") => `<span data-count="${n}" data-fmt="${f}"${extra}>0</span>`;
+const hour12 = h => `${((h + 11) % 12) + 1} ${h < 12 ? "AM" : "PM"}`;
+
+/* palettes: bg (css background), fg, ac (accent), bg2 (text on accent) */
+const P = {
+  violet: { bg: "radial-gradient(120% 80% at 20% 10%, #8b5cf6 0%, #3b0764 55%, #12002b 100%)", fg: "#fff", ac: "#d9f99d", bg2: "#1a0638" },
+  lime:   { bg: "linear-gradient(160deg, #d9f99d 0%, #a3e635 100%)", fg: "#0c1a05", ac: "#5b21b6", bg2: "#fff", light: 1 },
+  coral:  { bg: "radial-gradient(120% 90% at 80% 0%, #ff8a65 0%, #f43f5e 50%, #7f1d3a 100%)", fg: "#fff", ac: "#fde047", bg2: "#4c0519" },
+  ink:    { bg: "radial-gradient(110% 70% at 50% 0%, #1e3a8a 0%, #0b1023 60%, #05060d 100%)", fg: "#fff", ac: "#38bdf8", bg2: "#051126" },
+  sun:    { bg: "linear-gradient(170deg, #fde047 0%, #fb923c 100%)", fg: "#2a0e00", ac: "#be123c", bg2: "#fff", light: 1 },
+  mint:   { bg: "radial-gradient(120% 90% at 0% 100%, #34d399 0%, #047857 55%, #022c22 100%)", fg: "#fff", ac: "#fef08a", bg2: "#022c22" },
+  pink:   { bg: "linear-gradient(165deg, #fbcfe8 0%, #f472b6 100%)", fg: "#3b0a26", ac: "#1e1b4b", bg2: "#fff", light: 1 },
+  night:  { bg: "radial-gradient(100% 60% at 70% 20%, #312e81 0%, #0f0a2e 60%, #04020f 100%)", fg: "#fff", ac: "#f0abfc", bg2: "#1e0b3a" },
+  cyan:   { bg: "linear-gradient(160deg, #a5f3fc 0%, #22d3ee 100%)", fg: "#042f2e", ac: "#9d174d", bg2: "#fff", light: 1 },
+  ember:  { bg: "radial-gradient(130% 90% at 50% 110%, #f97316 0%, #9a3412 45%, #1c0a02 100%)", fg: "#fff", ac: "#fed7aa", bg2: "#431407" },
+  paper:  { bg: "linear-gradient(170deg, #fafaf9 0%, #e7e5e4 100%)", fg: "#111", ac: "#e11d48", bg2: "#fff", light: 1 },
+  black:  { bg: "#0a0a0a", fg: "#fff", ac: "#a3e635", bg2: "#0a0a0a" },
+};
+
+/* decorative layers (pure CSS/SVG, seeded per slide) */
+function deco(kind, p) {
+  const c = p.ac;
+  switch (kind) {
+    case "blobs": return `<div class="deco"><div class="float" style="position:absolute;width:90cqw;height:90cqw;right:-40cqw;top:-25cqw;border-radius:50%;background:radial-gradient(circle,${c}55,transparent 65%)"></div><div class="float" style="animation-delay:-6s;position:absolute;width:80cqw;height:80cqw;left:-35cqw;bottom:-30cqw;border-radius:50%;background:radial-gradient(circle,${c}44,transparent 65%)"></div></div>`;
+    case "rings": return `<div class="deco"><svg class="spin" viewBox="0 0 200 200" style="position:absolute;width:150cqw;right:-70cqw;top:-50cqw;opacity:.35">${[90,72,54,36].map((r,i)=>`<circle cx="100" cy="100" r="${r}" fill="none" stroke="${c}" stroke-width="${i%2?1:6}" stroke-dasharray="${i*7+4} ${i*5+6}"/>`).join("")}</svg></div>`;
+    case "stripes": return `<div class="deco" style="background:repeating-linear-gradient(-35deg, transparent 0 9cqw, ${c}22 9cqw 12cqw);mask-image:linear-gradient(transparent 40%, #000)"></div>`;
+    case "grid": return `<div class="deco" style="background-image:linear-gradient(${p.fg}14 1px,transparent 1px),linear-gradient(90deg,${p.fg}14 1px,transparent 1px);background-size:8cqw 8cqw;mask-image:radial-gradient(circle at 70% 20%,#000,transparent 70%)"></div>`;
+    case "stars": { let s = ""; for (let i = 0; i < 60; i++) { const x = (i * 37.7) % 100, y = (i * 61.3) % 100, r = (i % 3) * .25 + .2; s += `<circle cx="${x}" cy="${y}" r="${r}" fill="#fff" opacity="${.3 + (i % 5) / 8}"/>`; } return `<div class="deco"><svg viewBox="0 0 100 100" preserveAspectRatio="none" style="width:100%;height:100%">${s}</svg></div>`; }
+    case "sun": return `<div class="deco"><div class="spin" style="position:absolute;width:180cqw;height:180cqw;left:-40cqw;top:-120cqw;border-radius:50%;background:repeating-conic-gradient(${c}30 0 6deg, transparent 6deg 18deg)"></div></div>`;
+    case "wave": return `<div class="deco"><svg viewBox="0 0 400 200" preserveAspectRatio="none" style="position:absolute;bottom:0;width:100%;height:35%;opacity:.45"><path class="float" fill="${c}" d="M0 120 C 80 60 160 180 240 110 S 360 60 400 100 V200 H0Z"/></svg></div>`;
+    default: return "";
+  }
+}
+
+/* ---------------------------------------------------------------- slides */
+const T = D.totals;
+const slides = [];
+const add = (pal, decoKind, html, opts = {}) => slides.push({ p: P[pal], decoKind, html, ...opts });
+
+// 1 — intro
+add("violet", "blobs", `
+  <div class="kicker in">Hey ${esc(D.name)} 👋</div>
+  <div class="h1 in" style="--d:.15s">Your<br>${D.year}<br><span class="accent">AI Wrap</span><br>is here.</div>
+  <div class="body in mt2" style="--d:.45s">A year of prompts, late nights and a lot of tokens. Let's unwrap it.</div>`);
+
+// 2 — the headline numbers
+add("lime", "stripes", `
+  <div class="kicker in">This year you sent</div>
+  <div class="mega pop" style="--d:.1s">${count(T.prompts)}</div>
+  <div class="h2 in" style="--d:.3s">prompts</div>
+  <div class="body in mt2" style="--d:.55s">across <b>${count(T.sessions)}</b> sessions in <b>${count(T.projects)}</b> projects,
+  on <b>${count(T.active_days)}</b> different days.</div>`);
+
+// 3 — time together
+const weeks = T.focus_hours / 40;
+add("ink", "stars", `
+  <div class="kicker in">You and Claude spent</div>
+  <div class="mega pop accent" style="--d:.1s">${count(T.focus_hours)}</div>
+  <div class="h2 in" style="--d:.3s">hours together</div>
+  <div class="body in mt2" style="--d:.55s">That's about <b>${weeks.toFixed(1)}</b> full work weeks.</div>
+  ${T.claude_hours > T.focus_hours * 1.1 ? `<div class="quote in mt2" style="--d:.8s">Running sessions in parallel, Claude put in <b class="accent">${fmt(T.claude_hours)} hours</b>. Overtime, paid in tokens.</div>` : ""}`);
+
+// 4 — first prompt
+if (D.first_prompt) add("paper", "grid", `
+  <div class="kicker in">It all started on</div>
+  <div class="h2 in" style="--d:.15s">${esc(D.first_prompt.when)}</div>
+  <div class="body in mt1" style="--d:.3s">in <b>${esc(D.first_prompt.project)}</b>, with:</div>
+  ${D.first_prompt.text ? `<div class="quote dark mono in mt2" style="--d:.5s;font-size:4.2cqw">“${esc(D.first_prompt.text)}${D.first_prompt.text.length >= 180 ? "…" : ""}”</div>` : `<div class="quote dark in mt2" style="--d:.5s">(your words stay private 🤫)</div>`}
+  <div class="small in mt2" style="--d:.8s">The first of ${fmt(T.prompts)}.</div>`, { cls: "light" });
+
+// 5 — top project
+if (D.top_projects.length) {
+  const [p1, ...rest] = D.top_projects;
+  add("coral", "rings", `
+    <div class="kicker in">Your #1 project of ${D.year}</div>
+    <div class="h1 slam" style="--d:.2s;font-size:${p1.name.length > 16 ? 9 : 13}cqw;word-break:break-word">${esc(p1.name)}</div>
+    <div class="body in mt1" style="--d:.5s"><b>${fmt(p1.prompts)}</b> prompts · <b>${fmt(p1.sessions)}</b> sessions · <b>${p1.hours >= 100 ? fmt(p1.hours) : p1.hours}</b> h</div>
+    ${rest.length ? `<ol class="rank mt3">${rest.map((p, i) => `<li class="in" style="--d:${.8 + i * .12}s"><span class="n">${i + 2}</span><span class="t">${esc(p.name)}</span><span class="v">${fmt(p.prompts)}</span></li>`).join("")}</ol>` : ""}`);
+}
+
+// 6 — top tools
+if (D.tools.length) {
+  const b = D.bash[0];
+  add("black", "grid", `
+    <div class="kicker in">Claude's most-played tools</div>
+    <ol class="rank mt1">${D.tools.slice(0, 5).map((t, i) => `<li class="in" style="--d:${.15 + i * .12}s"><span class="n">${i + 1}</span><span class="t">${esc(t.name)}</span><span class="v">${compact(t.count)}</span></li>`).join("")}</ol>
+    <div class="body in mt3" style="--d:.9s">${fmt(T.tool_calls)} tool calls in total.${b ? ` Favorite shell command: <b class="accent mono">${esc(b.name)}</b>, run ${fmt(b.count)} times.` : ""}</div>`);
+}
+
+// 7 — models
+if (D.models.length) {
+  const total = D.models.reduce((a, m) => a + m.msgs, 0) || 1;
+  const top = D.models[0];
+  const tl = D.journey.length > 7 ? D.journey.slice(-7) : D.journey;
+  add("night", "stars", `
+    <div class="kicker in">Your model of the year</div>
+    <div class="h1 slam accent" style="--d:.15s">${esc(top.name)}</div>
+    <div class="body in mt1" style="--d:.4s">${pct(top.msgs, T.assistant_msgs)}% of all replies · first used ${esc(top.first)}</div>
+    ${tl.length > 1 ? `<div class="small in mt3" style="--d:.6s">YOUR MODEL JOURNEY${D.journey.length > tl.length ? ` (latest ${tl.length} of ${D.journey.length})` : ""}</div>
+    <div class="timeline mt1">${tl.map((j, i) => `<div class="in" style="--d:${.7 + i * .1}s"><span>${esc(j.name)}</span><small>${esc(j.first)}</small></div>`).join("")}</div>` : ""}`);
+}
+
+// 8 — clock
+if (D.peak_hour !== null) {
+  const max = Math.max(...D.hours) || 1;
+  const wedges = D.hours.map((v, h) => {
+    const a0 = (h / 24) * 2 * Math.PI - Math.PI / 2, a1 = ((h + 1) / 24) * 2 * Math.PI - Math.PI / 2;
+    const r0 = 26, r = 26 + 22 * (v / max);
+    const pt = (a, rr) => `${(50 + rr * Math.cos(a)).toFixed(2)} ${(50 + rr * Math.sin(a)).toFixed(2)}`;
+    return `<path class="wedge" style="--i:${h}" d="M${pt(a0 + .02, r0)} L${pt(a0 + .02, r)} A${r} ${r} 0 0 1 ${pt(a1 - .02, r)} L${pt(a1 - .02, r0)} A${r0} ${r0} 0 0 0 ${pt(a0 + .02, r0)}Z" fill="${h === D.peak_hour ? "var(--ac)" : "currentColor"}" opacity="${h === D.peak_hour ? 1 : .25 + .6 * v / max}"/>`;
+  }).join("");
+  const labels = [0, 6, 12, 18].map(h => { const a = (h / 24) * 2 * Math.PI - Math.PI / 2; return `<text x="${50 + 54 * Math.cos(a)}" y="${50 + 54 * Math.sin(a) + 1.5}" text-anchor="middle" font-size="4" font-weight="800" fill="currentColor" opacity=".7">${String(h).padStart(2, "0")}</text>`; }).join("");
+  const tag = D.traits.night >= 15 ? "Certified night owl 🦉" : D.traits.early >= 10 ? "Early bird 🐦" : "Strictly business hours 💼";
+  add("pink", "sun", `
+    <div class="kicker in">Your golden hour</div>
+    <div class="h1 slam" style="--d:.1s">${String(D.peak_hour).padStart(2, "0")}:00</div>
+    <div class="body in mt1" style="--d:.3s">was when you prompted the most.</div>
+    <div class="clock mt2 in" style="--d:.35s"><svg viewBox="-8 -8 116 116">${wedges}${labels}</svg>
+      <div class="center"><div><div class="h3">${D.traits.night}%</div><div class="small">after 10 PM</div></div></div></div>
+    <div class="pill in mt2" style="--d:1.2s;align-self:flex-start">${tag}</div>`, { cls: "light" });
+}
+
+// 9 — months & weekdays
+{
+  const maxM = Math.max(...D.months) || 1;
+  const wdMax = D.weekdays.indexOf(Math.max(...D.weekdays));
+  add("mint", "wave", `
+    <div class="kicker in">Your biggest month</div>
+    <div class="h1 slam accent" style="--d:.1s">${MONTHS_LONG[D.peak_month]}</div>
+    <div class="body in mt1" style="--d:.3s">${fmt(D.months[D.peak_month])} prompts. ${D.busiest_day ? `Your busiest single day: <b>${esc(D.busiest_day.date)}</b>, with ${fmt(D.busiest_day.prompts)} prompts across ${fmt(D.busiest_day.sessions)} sessions.` : ""}</div>
+    <div class="vbars mt2">${D.months.map((v, i) => `<div class="col"><div class="bar ${i === D.peak_month ? "hi" : ""}" style="--i:${i};--h:${Math.max(2, 100 * v / maxM)}%"></div><div class="lbl">${MONTHS[i][0]}</div></div>`).join("")}</div>
+    <div class="body in mt2" style="--d:.9s">Favorite day of the week: <b class="accent">${WD_LONG[wdMax]}</b>.</div>`);
+}
+
+// 10 — streak + heatmap
+{
+  const pad = (new Date(D.year, 0, 1).getDay() + 6) % 7; // monday-first
+  const mx = Math.max(...D.days) || 1;
+  const lvl = v => !v ? "" : v < mx * .1 ? "l1" : v < mx * .3 ? "l2" : v < mx * .6 ? "l3" : "l4";
+  const cells = Array(pad).fill(`<i class="pad"></i>`).concat(D.days.map((v, i) => `<i class="${lvl(v)}" style="--i:${i}"></i>`)).join("");
+  add("ink", "blobs", `
+    <div class="kicker in">Your longest streak</div>
+    <div class="mega pop accent" style="--d:.1s">${count(D.streak.days)}</div>
+    <div class="h2 in" style="--d:.3s">days in a row</div>
+    <div class="body in mt1" style="--d:.45s">${esc(D.streak.from)} → ${esc(D.streak.to)}. You showed up on ${pct(T.active_days, D.days.length)}% of all days this year.</div>
+    <div class="heat mt3">${cells}</div>`);
+}
+
+// 11 — marathon + multitasking
+if (D.marathon) add("sun", "sun", `
+  <div class="kicker in">Your marathon session</div>
+  <div class="mega pop" style="--d:.1s">${D.marathon.hours}<span style="font-size:.4em">h</span></div>
+  <div class="body in" style="--d:.3s">of non-stop work on <b>${esc(D.marathon.project)}</b> (${esc(D.marathon.date)})${D.marathon.prompts <= 5 ? `, from just <b>${D.marathon.prompts}</b> prompt${D.marathon.prompts === 1 ? "" : "s"}. Talk about delegation.` : `, over ${fmt(D.marathon.prompts)} prompts.`}</div>
+  ${D.peak_parallel && D.peak_parallel.count > 1 ? `<div class="tile in mt3" style="--d:.7s"><b>${count(D.peak_parallel.count)} Claudes</b><span>running at once, your peak multitasking moment (${esc(D.peak_parallel.when)}).</span></div>` : ""}`, { cls: "light" });
+
+// 12 — most repeated prompt
+if (D.repeated.length) {
+  const [r1, ...rr] = D.repeated;
+  add("violet", "rings", `
+    <div class="kicker in">Your most-played prompt</div>
+    <div class="h1 slam mono accent" style="--d:.15s;font-size:${r1.text.length > 12 ? 9 : 15}cqw;word-break:break-word">“${esc(r1.text)}”</div>
+    <div class="body in mt1" style="--d:.4s">sent <b>${fmt(r1.count)}</b> times. A classic.</div>
+    ${rr.length ? `<ol class="rank mt3">${rr.map((r, i) => `<li class="in" style="--d:${.6 + i * .12}s"><span class="n">${i + 2}</span><span class="t mono" style="font-size:4.6cqw">${esc(r.text)}</span><span class="v">${fmt(r.count)}×</span></li>`).join("")}</ol>` : ""}`);
+}
+
+// 13 — words
+if (D.words.length > 5) {
+  const mx = D.words[0].count, mn = D.words[D.words.length - 1].count;
+  const cols = ["var(--fg)", "var(--ac)"];
+  const ws = D.words.slice(0, 22).map((w, i) => ({ ...w, i })).sort((a, b) => ((a.i * 7) % 11) - ((b.i * 7) % 11));
+  const novels = T.words_typed / 90000;
+  add("cyan", "grid", `
+    <div class="kicker in">Your vocabulary, ranked</div>
+    <div class="cloud mt1">${ws.map(w => `<span class="pop" style="--d:${.1 + w.i * .05}s;font-size:${4 + 9 * Math.sqrt((w.count - mn) / Math.max(mx - mn, 1))}cqw;color:${cols[w.i % 3 === 0 ? 1 : 0]}">${esc(w.word)}</span>`).join("")}</div>
+    <div class="body in mt3" style="--d:1.3s">You wrote <b>${fmt(T.words_typed)}</b> words to Claude${novels >= .5 ? `, roughly <b>${novels.toFixed(1)}</b> novels' worth` : ""}. Typical prompt: ${fmt(D.prompt_len.median)} characters. Biggest paste: <b>${compact(D.prompt_len.longest)}</b>.</div>`, { cls: "light" });
+}
+
+// 14 — manners
+{
+  const m = D.manners;
+  add("coral", "stripes", `
+    <div class="kicker in">Manners check</div>
+    <div class="h2 in" style="--d:.1s">How you talk to your AI</div>
+    <div class="tiles mt2">
+      <div class="tile in" style="--d:.3s"><b>${count(m.please)}</b><span>× “please”</span></div>
+      <div class="tile in" style="--d:.4s"><b>${count(m.thanks)}</b><span>× “thanks”</span></div>
+      <div class="tile in" style="--d:.5s"><b>${count(m.questions)}</b><span>questions asked</span></div>
+      <div class="tile in" style="--d:.6s"><b>${count(m.interrupts)}</b><span>times you hit Esc mid-answer</span></div>
+      <div class="tile in" style="--d:.7s"><b>${count(m.swears)}</b><span>swear words 🙊</span></div>
+      <div class="tile in" style="--d:.8s"><b>${count(m.abs_right)}</b><span>“You're absolutely right!”</span></div>
+    </div>
+    <div class="small in mt2" style="--d:1s">${m.please + m.thanks > m.swears * 5 ? "When the robots take over, they'll remember you kindly." : "The robots will remember this."}</div>`);
+}
+
+// 15 — tokens
+if (T.output_tokens > 0) {
+  const wp = T.output_tokens / 780000; // War and Peace ≈ 587k words ≈ 780k tokens
+  add("night", "stars", `
+    <div class="kicker in">Claude wrote you</div>
+    <div class="mega pop accent" style="--d:.1s">${count(T.output_tokens, "compact")}</div>
+    <div class="h2 in" style="--d:.3s">tokens</div>
+    <div class="body in mt1" style="--d:.5s">That's about <b>${fmt(wp)}×</b> the length of <i>War and Peace</i>.</div>
+    <div class="tiles mt3">
+      <div class="tile in" style="--d:.7s"><b>${count(T.input_tokens, "compact")}</b><span>tokens of context read</span></div>
+      <div class="tile in" style="--d:.8s"><b>${count(T.think_hours)}h</b><span>spent thinking before answering</span></div>
+      ${D.compactions ? `<div class="tile wide in" style="--d:.9s"><b>${count(D.compactions)}</b><span>times you filled the context window and Claude had to compact</span></div>` : ""}
+    </div>`);
+}
+
+// 16 — code
+if (D.code.files > 0) {
+  const c = D.code, lmax = (D.languages[0] || {}).count || 1;
+  add("lime", "grid", `
+    <div class="kicker in">The code you shipped together</div>
+    <div class="big pop" style="--d:.1s">+${count(c.added, "compact")}</div>
+    <div class="h3 in" style="--d:.25s;opacity:.7">−${compact(c.removed)} lines</div>
+    <div class="body in mt1" style="--d:.4s">across <b>${fmt(c.files)}</b> files. ${c.most_edited ? `Most-edited: <b class="mono">${esc(c.most_edited.name)}</b> (${fmt(c.most_edited.count)} edits).` : ""}</div>
+    ${D.languages.length ? `<div class="hbars mt3">${D.languages.slice(0, 5).map((l, i) => `<div class="hbar in" style="--d:${.5 + i * .1}s"><span>${esc(l.name)}</span><div class="track"><div class="fill" style="--w:${Math.max(8, 100 * l.count / lmax)}%;--d:${.6 + i * .1}s">${compact(l.count)}</div></div></div>`).join("")}</div>` : ""}`, { cls: "light" });
+}
+
+// 17 — delegation
+if (D.agents.total || D.skills.length || D.slash.length) {
+  const a = D.agents;
+  add("ember", "rings", `
+    <div class="kicker in">You're not a solo act</div>
+    ${a.total ? `<div class="mega pop accent" style="--d:.1s">${count(a.total)}</div><div class="h3 in" style="--d:.3s">subagents spawned</div>
+    <div class="body in mt1" style="--d:.45s">${a.types.slice(0, 3).map(t => `${esc(t.name)} <b>${fmt(t.count)}</b>`).join(" · ")}</div>` : ""}
+    ${D.skills.length ? `<div class="small in mt3" style="--d:.6s">TOP SKILLS</div><ol class="rank mt1">${D.skills.slice(0, 3).map((s, i) => `<li class="in" style="--d:${.7 + i * .1}s"><span class="n">${i + 1}</span><span class="t" style="font-size:4.4cqw">${esc(s.name.split(":").pop())}</span><span class="v">${fmt(s.count)}</span></li>`).join("")}</ol>` : ""}
+    ${D.slash.length ? `<div class="small in mt2" style="--d:1s">FAVORITE SLASH COMMANDS</div><div class="body in mt1 mono" style="--d:1.1s">${D.slash.slice(0, 4).map(s => `${esc(s.name)} <span style="opacity:.6">${fmt(s.count)}</span>`).join(" &nbsp; ")}</div>` : ""}`);
+}
+
+// 18 — robots
+if (D.robots.sessions + D.robots.sdk_sessions > 20) {
+  const r = D.robots;
+  add("paper", "grid", `
+    <div class="kicker in">Plot twist 🤖</div>
+    <div class="h2 in" style="--d:.1s">Not every session was you.</div>
+    <div class="body in mt2" style="--d:.3s">Automations started</div>
+    <div class="big pop" style="--d:.4s">${count(r.sessions + r.sdk_sessions)}</div>
+    <div class="body in" style="--d:.5s">sessions on your behalf${r.sdk_sessions ? ` (${fmt(r.sdk_sessions)} headless)` : ""}. We left them out of your stats.</div>
+    ${r.top.length ? `<div class="quote dark mono in mt2" style="--d:.8s;font-size:4cqw">${r.top.map(t => `“${esc(t.text.split("\n")[0].slice(0, 48))}” ×${fmt(t.count)}`).join("<br>")}</div>` : ""}`, { cls: "light" });
+}
+
+// 19 — cost
+if (T.cost > 0) add("mint", "sun", `
+  <div class="kicker in">If you'd paid by the token…</div>
+  <div class="mega pop accent" style="--d:.1s">$${count(T.cost, "compact")}</div>
+  <div class="body in mt2" style="--d:.4s">is roughly what this year would have cost at API list prices.</div>
+  <div class="small in mt2" style="--d:.7s">An estimate: recorded session costs where available, list prices otherwise. Your actual bill depends on your plan.</div>`);
+
+// 20 — archetype
+{
+  const a = D.archetype;
+  const emoji = { "The Conductor": "🎼", "The Night Owl": "🦉", "The Early Bird": "🌅", "The Weekend Warrior": "🏕️", "The Marathoner": "🏃", "The Diplomat": "🤝", "The Polyglot": "🌍", "The Speedrunner": "⚡" }[a.name] || "✨";
+  add("violet", "sun", `
+    <div class="kicker in">Your ${D.year} AI personality</div>
+    <div class="pop" style="--d:.2s;font-size:28cqw;line-height:1">${emoji}</div>
+    <div class="h1 slam accent mt1" style="--d:.5s">${esc(a.name)}</div>
+    <div class="h3 in mt2" style="--d:.9s">${esc(a.tagline)}</div>
+    <div class="small in mt3" style="--d:1.2s">With strong hints of ${a.runners.map(esc).join(" and ")}.</div>`);
+}
+
+// 21 — summary
+{
+  const mdl = D.models[0];
+  add("black", "blobs", `
+    <div class="kicker in" style="font-size:5cqw">${esc(D.name)}'s ${D.year} AI Wrap</div>
+    <div class="summary mt2">
+      <div class="in" style="--d:.1s"><h6>Top projects</h6><ol>${D.top_projects.slice(0, 5).map(p => `<li>${esc(p.name)}</li>`).join("")}</ol></div>
+      ${D.tools.length
+        ? `<div class="in" style="--d:.2s"><h6>Top tools</h6><ol>${D.tools.slice(0, 5).map(t => `<li>${esc(t.name)}</li>`).join("")}</ol></div>`
+        : `<div class="in" style="--d:.2s"><h6>Top commands</h6><ol>${D.slash.slice(0, 5).map(t => `<li>${esc(t.name)}</li>`).join("")}</ol></div>`}
+      <div class="in" style="--d:.3s"><h6>Prompts</h6><div class="stat">${fmt(T.prompts)}</div></div>
+      <div class="in" style="--d:.35s"><h6>Hours together</h6><div class="stat">${fmt(T.focus_hours)}</div></div>
+      ${mdl ? `<div class="in" style="--d:.4s"><h6>Top model</h6><div class="stat accent" style="font-size:6.4cqw">${esc(mdl.name)}</div></div>`
+            : `<div class="in" style="--d:.4s"><h6>Golden hour</h6><div class="stat accent">${String(D.peak_hour).padStart(2, "0")}:00</div></div>`}
+      ${T.output_tokens ? `<div class="in" style="--d:.45s"><h6>Tokens written</h6><div class="stat">${compact(T.output_tokens)}</div></div>`
+            : `<div class="in" style="--d:.45s"><h6>Active days</h6><div class="stat">${fmt(T.active_days)}</div></div>`}
+      <div class="in" style="--d:.5s"><h6>Personality</h6><div class="stat accent" style="font-size:6.4cqw">${esc(D.archetype.name.replace("The ", ""))}</div></div>
+      <div class="in" style="--d:.55s"><h6>Longest streak</h6><div class="stat">${D.streak.days}d</div></div>
+    </div>
+    <div class="in mt3" style="--d:.8s;display:flex;gap:3cqw;align-items:center">
+      <span class="pill replay">↺ tap to replay</span><span class="small">Screenshot to share</span></div>`, { last: true });
+}
+
+/* ---------------------------------------------------------------- render + nav */
+const host = document.getElementById("slides"), prog = document.getElementById("progress"), stage = document.getElementById("stage");
+document.getElementById("brandL").textContent = `AI Wrap ${D.year}`;
+document.title = `${D.name}'s ${D.year} AI Wrap`;
+host.innerHTML = slides.map((s, i) => `<section class="slide ${s.cls || ""}" style="--bg:${s.p.bg};--fg:${s.p.fg};--ac:${s.p.ac};--bg2:${s.p.bg2}">${deco(s.decoKind, s.p)}${s.html}</section>`).join("");
+prog.innerHTML = slides.map(() => "<i><b></b></i>").join("");
+const els = [...host.children], bars = [...prog.children];
+let cur = -1, timer = null, playing = false;
+
+function runCounters(el) {
+  el.querySelectorAll("[data-count]").forEach(c => {
+    const target = +c.dataset.count, f = c.dataset.fmt === "compact" ? compact : (n => Number.isInteger(target) ? fmt(n) : n.toFixed(1));
+    const t0 = performance.now(), dur = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 1400;
+    const step = t => {
+      const k = dur ? Math.min(1, (t - t0) / dur) : 1, e = 1 - Math.pow(1 - k, 4);
+      c.textContent = f(k < 1 ? target * e : target);
+      if (k < 1 && els[cur] === el) requestAnimationFrame(step);
+      else c.textContent = f(target);
+    };
+    requestAnimationFrame(step);
+  });
+}
+function go(i) {
+  if (i < 0 || i >= els.length || i === cur) return;
+  if (cur >= 0) els[cur].classList.remove("active");
+  cur = i;
+  const el = els[cur];
+  void el.offsetWidth; // restart CSS animations
+  el.classList.add("active");
+  stage.style.setProperty("--fgc", slides[cur].p.fg);
+  stage.querySelector(".brand").style.color = slides[cur].p.fg;
+  document.getElementById("hint").style.color = slides[cur].p.fg;
+  document.getElementById("hint").style.display = cur === 0 ? "" : "none";
+  bars.forEach((b, j) => { b.className = j < cur ? "done" : j === cur ? "now" : ""; });
+  bars.forEach(b => { b.firstChild.style.background = slides[cur].p.fg; b.style.background = slides[cur].p.fg + "40"; });
+  runCounters(el);
+  schedule();
+}
+function schedule() {
+  clearTimeout(timer);
+  if (!playing || cur >= els.length - 1) return;
+  const dur = 8000 + (els[cur].textContent.length > 260 ? 3000 : 0);
+  stage.style.setProperty("--dur", dur + "ms");
+  const b = bars[cur].firstChild; b.style.animation = "none"; void b.offsetWidth; b.style.animation = "";
+  timer = setTimeout(() => go(cur + 1), dur);
+}
+function togglePlay() {
+  playing = !playing;
+  stage.classList.toggle("playing", playing);
+  document.getElementById("play").textContent = playing ? "❚❚ pause" : "▶︎ auto";
+  schedule();
+}
+document.getElementById("next").onclick = () => go(cur === els.length - 1 ? 0 : cur + 1);
+document.getElementById("prev").onclick = () => go(cur - 1);
+document.getElementById("play").onclick = e => { e.stopPropagation(); togglePlay(); };
+document.addEventListener("keydown", e => {
+  if (["ArrowRight", " ", "Enter", "PageDown"].includes(e.key)) { e.preventDefault(); go(cur + 1); }
+  else if (["ArrowLeft", "PageUp", "Backspace"].includes(e.key)) { e.preventDefault(); go(cur - 1); }
+  else if (e.key === "Home") go(0);
+  else if (e.key === "End") go(els.length - 1);
+  else if (e.key.toLowerCase() === "p") togglePlay();
+});
+let tx = null;
+stage.addEventListener("touchstart", e => { tx = e.touches[0].clientX; }, { passive: true });
+stage.addEventListener("touchend", e => { if (tx === null) return; const dx = e.changedTouches[0].clientX - tx; if (Math.abs(dx) > 50) go(cur + (dx < 0 ? 1 : -1)); tx = null; });
+go(Math.min(els.length - 1, Math.max(0, (parseInt(location.hash.slice(1), 10) || 1) - 1)));
+</script>
+</body>
+</html>
