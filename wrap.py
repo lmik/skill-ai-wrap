@@ -347,7 +347,24 @@ def streak(days: set[dt.date]):
     return best, start, best_end
 
 
-def aggregate(results, year, private, hide_projects=False):
+def load_history(path: Path, year: int):
+    """history.jsonl keeps every prompt typed locally, even after transcripts are cleaned up."""
+    out = []
+    if not path.is_file():
+        return out
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+                t = dt.datetime.fromtimestamp(d["timestamp"] / 1000)
+            except Exception:
+                continue
+            if t.year == year and isinstance(d.get("display"), str):
+                out.append((t, d.get("sessionId"), d.get("project"), d["display"]))
+    return out
+
+
+def aggregate(results, year, private, hide_projects=False, history=()):
     seen_msg, seen_tool, seen_prompt = set(), set(), set()
     sessions = {}
     model_tokens = collections.defaultdict(lambda: [0, 0, 0, 0, 0])  # in,out,cr,cc,msgs
@@ -445,6 +462,29 @@ def aggregate(results, year, private, hide_projects=False):
             t = parse_ts(p[1])
             if t and t.year == year:
                 prompts.append((t, p[2], p[3], p[4], p[5]))
+
+    # ---- merge history.jsonl for sessions whose transcripts are gone
+    known_sessions = set(sessions)
+    prompt_secs = {int(p[0].timestamp()) for p in prompts}
+    from_history = 0
+    for t, sid, proj, text in history:
+        if sid and sid in known_sessions:
+            continue
+        sec = int(t.timestamp())
+        if not sid and any(s in prompt_secs for s in range(sec - 5, sec + 6)):
+            continue
+        sid = sid or f"hist:{proj}:{t.date()}"
+        if sid not in sessions:
+            sessions[sid] = {"project": project_name(proj, proj or "unknown"), "entry": "cli"}
+        sess_events[sid].append(t.isoformat())
+        stripped = text.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("/"):
+            slash[stripped.split()[0]] += 1
+            continue
+        prompts.append((t, sid, text, 0, len(text)))
+        from_history += 1
 
     # ---- automated / scheduled prompts: the same one-prompt session repeated many times
     by_session = collections.defaultdict(list)
@@ -662,6 +702,7 @@ def aggregate(results, year, private, hide_projects=False):
     return {
         "year": year,
         "generated": dt.datetime.now().strftime("%Y-%m-%d"),
+        "from_history": from_history,
         "totals": {
             "prompts": len(human),
             "sessions": len(real_sessions),
@@ -726,7 +767,7 @@ def aggregate(results, year, private, hide_projects=False):
 
 
 def default_name():
-    for cmd in (["git", "config", "--global", "user.name"],):
+    for cmd in (["id", "-F"], ["git", "config", "--global", "user.name"]):
         try:
             n = subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout.strip()
             if n:
@@ -763,7 +804,8 @@ def main():
             if i % 1000 == 0:
                 print(f"  {i:,}/{len(files):,}", file=sys.stderr)
 
-    stats = aggregate(results, a.year, a.private or a.share, a.hide_projects or a.share)
+    history = load_history(Path(a.claude_dir).expanduser() / "history.jsonl", a.year)
+    stats = aggregate(results, a.year, a.private or a.share, a.hide_projects or a.share, history)
     stats["name"] = a.name or default_name()
     stats["private"] = a.private or a.share
     if stats["totals"]["prompts"] == 0:
