@@ -5,8 +5,8 @@ Reads the local Claude Code transcripts (~/.claude/projects/**/*.jsonl), compute
 stats for one calendar year and writes a single self-contained HTML file.
 
 Usage:
-    python3 wrap.py                       # current year, writes ai-wrap-<year>.html
-    python3 wrap.py --year 2025 --name Sam --private --open
+    python3 scripts/wrap.py                       # current year -> ~/ai-wrap/ai-wrap-<year>.html
+    python3 scripts/wrap.py --year 2025 --name Sam --share --png --open
 
 Standard library only. Nothing leaves your machine.
 """
@@ -872,13 +872,13 @@ def main():
     ap.add_argument("--year", type=int, default=dt.date.today().year)
     ap.add_argument("--claude-dir", default=os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
     ap.add_argument("--name", default=None, help="name shown on the slides (default: git user.name)")
-    ap.add_argument("--out", default=None, help="output HTML path (default: ai-wrap-<year>.html)")
+    ap.add_argument("--out", default=None, help="output HTML path (default: ~/ai-wrap/ai-wrap-<year>.html)")
     ap.add_argument("--private", action="store_true", help="hide prompt excerpts (for sharing)")
     ap.add_argument("--hide-projects", action="store_true", help="replace project names with Project A, B, …")
     ap.add_argument("--share", action="store_true", help="shorthand for --private --hide-projects")
     ap.add_argument("--json", action="store_true", help="also write the raw stats as JSON")
     ap.add_argument("--png", nargs="?", const="", default=None, metavar="DIR",
-                    help="also export every slide as a 1080x1920 PNG (needs Chrome/Chromium/Edge)")
+                    help="also export every slide as a 1080x1920 PNG into DIR (default: next to the HTML; needs Chrome/Chromium/Edge)")
     ap.add_argument("--open", action="store_true", help="open the result in your browser")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     a = ap.parse_args()
@@ -903,7 +903,8 @@ def main():
     if stats["totals"]["prompts"] == 0:
         sys.exit(f"No prompts found for {a.year}. Try --year.")
 
-    out = Path(a.out or f"ai-wrap-{a.year}.html")
+    out = Path(a.out).expanduser() if a.out else Path.home() / "ai-wrap" / f"ai-wrap-{a.year}.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
     if a.json:
         out.with_suffix(".json").write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
     html = TEMPLATE.read_text(encoding="utf-8")
@@ -911,7 +912,7 @@ def main():
     out.write_text(html.replace("/*__WRAP_DATA__*/null", payload), encoding="utf-8")
     print(f"Wrote {out.resolve()}", file=sys.stderr)
     if a.png is not None:
-        export_pngs(out, Path(a.png or f"ai-wrap-{a.year}-slides"), a.year)
+        export_pngs(out, Path(a.png).expanduser() if a.png else out.parent / f"ai-wrap-{a.year}-slides", a.year)
     if a.open:
         webbrowser.open(out.resolve().as_uri())
 
