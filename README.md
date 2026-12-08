@@ -53,3 +53,7 @@ Press **P** for autoplay. Add `#5` to the URL to jump straight to a slide.
 - Set `CLAUDE_CONFIG_DIR` or `--claude-dir` if your config isn't at `~/.claude`.
 
 Generated `ai-wrap-*.html` files contain your personal data and are git-ignored.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
